@@ -63,16 +63,10 @@ struct HasFpFromChars {
 };
 #endif
 
-// True when the significand of the token (the digits in front of the
-// exponent) holds a non-zero digit, i.e. when the value is not exactly zero.
-// Used to tell an underflow to zero apart from a genuine zero.
-inline bool significand_is_nonzero(const std::string& token) {
-    for (char c : token) {
-        if (c == 'e' || c == 'E') break;
-        if (c >= '1' && c <= '9') return true;
-    }
-    return false;
-}
+// The significand helper lives inside the fallback converter because only
+// that converter needs it: when std::from_chars is available the fallback
+// is never instantiated and a free function would only trigger an unused
+// warning.
 
 // Converts an already validated RFC 8259 number token into a double.
 //
@@ -116,6 +110,17 @@ struct NumberConverter<true> {
 
 template <>
 struct NumberConverter<false> {
+    // True when the significand of the token (the digits in front of the
+    // exponent) holds a non-zero digit, i.e. when the value is not exactly
+    // zero. Used to tell an underflow to zero apart from a genuine zero.
+    static bool significand_is_nonzero(const std::string& token) {
+        for (char c : token) {
+            if (c == 'e' || c == 'E') break;
+            if (c >= '1' && c <= '9') return true;
+        }
+        return false;
+    }
+
     template <typename T>
     static NumConv convert(const std::string& token, T& out) {
         std::istringstream in(token);
