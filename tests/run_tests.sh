@@ -4,6 +4,27 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# The compiler used for the C++ unit tests. It has to be the same one the
+# Makefile uses for the build: GNU make predefines CXX (g++), so the
+# Makefile's `CXX ?= clang++` never takes effect. Hardcoding clang++ here
+# broke the suite on hosts that only ship g++ (and vice versa), so the
+# effective compiler is queried from make and only used as a fallback.
+if [[ -z "${CXX:-}" ]]; then
+    CXX_BIN="$(make -s -f Makefile print-cxx 2>/dev/null || true)"
+else
+    CXX_BIN="$CXX"
+fi
+if [[ -z "$CXX_BIN" ]] || ! command -v "$CXX_BIN" >/dev/null 2>&1; then
+    CXX_BIN=""
+    for cand in g++ clang++ c++; do
+        if command -v "$cand" >/dev/null 2>&1; then
+            CXX_BIN="$cand"
+            break
+        fi
+    done
+fi
+CXX_BIN="${CXX_BIN:-g++}"
+
 # 1. Build everything
 make build >/dev/null
 
@@ -80,11 +101,11 @@ if [[ "$got" != *'201'* && "$got" != *'"name":"carol"'* ]]; then
 fi
 
 # 4. JSON unit tests (compile + run a small C++ test)
-"${CXX:-clang++}" -std=c++17 -O2 -Iinclude tests/test_json.cpp src/zynta_json.o -o /tmp/zynta_test_json
+"$CXX_BIN" -std=c++17 -O2 -Iinclude tests/test_json.cpp src/zynta_json.o -o /tmp/zynta_test_json
 /tmp/zynta_test_json
 
 # 4b. JSON number-parsing regression tests (RFC 8259 number grammar)
-"${CXX:-clang++}" -std=c++17 -O2 -Iinclude tests/test_json_numbers.cpp src/zynta_json.o -o /tmp/zynta_test_json_numbers
+"$CXX_BIN" -std=c++17 -O2 -Iinclude tests/test_json_numbers.cpp src/zynta_json.o -o /tmp/zynta_test_json_numbers
 /tmp/zynta_test_json_numbers
 
 # 5. No-vis stdlib smoke: dict literal works as the zynta body type

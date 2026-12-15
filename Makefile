@@ -29,7 +29,7 @@ PGSQL_LIBS    := $(shell pkg-config --libs   libpq  2>/dev/null || echo "-L/opt/
 MYSQL_CFLAGS  := $(shell mysql_config --cflags 2>/dev/null || echo "")
 MYSQL_LIBS    := $(shell mysql_config --libs   2>/dev/null || echo "-lmysqlclient")
 
-.PHONY: all build test clean run-cpp-examples run-novis-examples
+.PHONY: all build test clean run-cpp-examples run-novis-examples print-cxx
 
 all: build
 
@@ -67,6 +67,13 @@ bin/zynta: src/zynta_cli.cpp
 # Tests
 test: build
 	bash tests/run_tests.sh
+
+# The effective C++ compiler. GNU make predefines CXX (g++), so the
+# `CXX ?= clang++` above never takes effect; this target lets the test
+# harness compile the unit tests with exactly the same toolchain as the
+# build instead of hardcoding a compiler that may not be installed.
+print-cxx:
+	@echo $(CXX)
 
 clean:
 	rm -f *.o *.a hello_cpp rest_api
