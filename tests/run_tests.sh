@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 # 1. Build everything
-make build >/dev/null
+make build CXX="${CXX:-clang++}" >/dev/null
 
 # 2. Smoke test the C++ server (hello_cpp) with curl
 ./hello_cpp 127.0.0.1 8765 &
@@ -40,6 +40,15 @@ if [[ "$got" != *'"name":"alice"'* ]] || [[ "$got" != *'"age":30'* ]]; then
     exit 1
 fi
 
+# A malformed JSON number must not be accepted silently: "01" is not a valid
+# RFC 8259 number, so the body parser rejects it and there is nothing to echo.
+got="$(curl -s --max-time 2 -X POST -H 'Content-Type: application/json' \
+    -d '{"name":"alice","age":01}' http://127.0.0.1:8765/echo)"
+if [[ "$got" != "null" ]]; then
+    echo "POST /echo with malformed number should not echo a body: $got" >&2
+    exit 1
+fi
+
 # 404
 got="$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:8765/missing)"
 if [[ "$got" != "404" ]]; then
@@ -71,8 +80,12 @@ if [[ "$got" != *'201'* && "$got" != *'"name":"carol"'* ]]; then
 fi
 
 # 4. JSON unit tests (compile + run a small C++ test)
-clang++ -std=c++17 -O2 -Iinclude tests/test_json.cpp src/zynta_json.o -o /tmp/zynta_test_json
+"${CXX:-clang++}" -std=c++17 -O2 -Iinclude tests/test_json.cpp src/zynta_json.o -o /tmp/zynta_test_json
 /tmp/zynta_test_json
+
+# 4b. JSON number-parsing regression tests (RFC 8259 number grammar)
+"${CXX:-clang++}" -std=c++17 -O2 -Iinclude tests/test_json_numbers.cpp src/zynta_json.o -o /tmp/zynta_test_json_numbers
+/tmp/zynta_test_json_numbers
 
 # 5. No-vis stdlib smoke: dict literal works as the zynta body type
 NOVIS="${NOVIS_DIR:-../novis}/novis"

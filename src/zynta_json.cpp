@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -38,10 +39,13 @@ struct Parser {
         if (eof()) fail("unexpected end of input");
         return data[pos++];
     }
+    static bool is_ws(char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+    }
     void skip_ws() {
         while (!eof()) {
             char c = data[pos];
-            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') ++pos;
+            if (is_ws(c)) ++pos;
             else break;
         }
     }
@@ -176,18 +180,82 @@ struct Parser {
     }
 
     double parse_number() {
-        // Parse a JSON number as a double. We don't try to detect integer
-        // overflow; if the user cares, they should keep integers in a safe
-        // range. (For 64-bit ints, callers can call json_as_int and round-trip
-        // through string parsing if needed.)
-        std::size_t start = pos;
-        if (!eof() && (peek() == '-' || peek() == '+')) ++pos;
-        while (!eof() && (std::isdigit((unsigned char)peek()) || peek() == '.' ||
-                          peek() == 'e' || peek() == 'E' || peek() == '+' || peek() == '-')) {
+        // RFC 8259 number grammar:
+        //   number = [ minus ] int [ frac ] [ exp ]
+        //   int    = zero / ( digit1-9 *DIGIT )
+        //   frac   = "." 1*DIGIT
+        //   exp    = ("e" / "E") [ minus / plus ] 1*DIGIT
+        //
+        // We scan the token ourselves instead of letting std::stod pick out a
+        // valid prefix: std::stod converts the longest prefix it understands
+        // and ignores the rest, so "1.2.3" used to parse as 1.2 and "1e5e5"
+        // as 100000 — a malformed number was accepted with the wrong value
+        // and no diagnostic at all. The scan below accepts exactly the
+        // grammar above and stops at the first character that cannot extend
+        // it; the terminator check then rejects anything that may not follow
+        // a number. Conversion stays on std::stod so valid numbers keep the
+        // exact double they had before.
+        //
+        // We don't try to detect integer overflow; if the user cares, they
+        // should keep integers in a safe range. (For 64-bit ints, callers can
+        // call json_as_int and round-trip through string parsing if needed.)
+        const std::size_t start = pos;
+
+        auto is_digit = [&](char c) {
+            return std::isdigit(static_cast<unsigned char>(c)) != 0;
+        };
+
+        // Reports the malformed token: everything scanned so far, plus the
+        // run of number-ish characters that follows, so the message quotes
+        // the whole offending token rather than just its first character.
+        auto invalid = [&](const char* why) {
+            std::size_t e = pos;
+            if (e < len) {
+                ++e;
+                while (e < len && (is_digit(data[e]) || data[e] == '.' ||
+                                   data[e] == 'e' || data[e] == 'E' ||
+                                   data[e] == '+' || data[e] == '-')) {
+                    ++e;
+                }
+            }
+            std::string tok(data + start, e - start);
+            fail("invalid number '" + tok + "': " + why);
+        };
+
+        if (!eof() && peek() == '-') ++pos;
+
+        // int — a leading zero stands alone: no further digit may follow it.
+        if (eof() || !is_digit(peek())) invalid("expected a digit");
+        if (peek() == '0') {
             ++pos;
+        } else {
+            while (!eof() && is_digit(peek())) ++pos;
         }
-        std::string n(data + start, pos - start);
-        if (n.empty()) fail("expected number");
+
+        // frac
+        if (!eof() && peek() == '.') {
+            ++pos;
+            if (eof() || !is_digit(peek())) invalid("expected a digit after '.'");
+            while (!eof() && is_digit(peek())) ++pos;
+        }
+
+        // exp
+        if (!eof() && (peek() == 'e' || peek() == 'E')) {
+            ++pos;
+            if (!eof() && (peek() == '+' || peek() == '-')) ++pos;
+            if (eof() || !is_digit(peek())) invalid("expected a digit in the exponent");
+            while (!eof() && is_digit(peek())) ++pos;
+        }
+
+        // Only whitespace, ',', '}' and ']' may follow a number.
+        if (!eof()) {
+            const char c = peek();
+            if (!is_ws(c) && c != ',' && c != '}' && c != ']') {
+                invalid("unexpected character after number");
+            }
+        }
+
+        const std::string n(data + start, pos - start);
         try {
             return std::stod(n);
         } catch (...) {
