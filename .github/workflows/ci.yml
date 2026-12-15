@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    name: build and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev
+
+      - name: Build
+        run: make build
+
+      - name: Test
+        run: bash tests/run_tests.sh
+
+  fallback-converter:
+    name: fallback number converter
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev
+
+      # The classic-locale fallback converter is only used on toolchains
+      # without the floating point std::from_chars overloads, so it would
+      # otherwise never be exercised by CI. This job builds the parser with
+      # the fallback selected and runs the same suite against it.
+      # `make clean` first, so that no object file from a previous
+      # non-fallback build can be reused: make does not track flag changes.
+      - name: Build with the fallback converter selected
+        run: |
+          make clean
+          make JSON_CXXFLAGS=-DZYNTA_JSON_FORCE_FALLBACK build
+
+      - name: Test
+        run: bash tests/run_tests.sh
+        env:
+          JSON_CXXFLAGS: -DZYNTA_JSON_FORCE_FALLBACK
