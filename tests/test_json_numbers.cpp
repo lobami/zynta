@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <exception>
 #include <locale>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -79,6 +80,16 @@ void check_rejects_with(const char* text, const char* needle) {
                     text, msg.c_str(), needle);
         ++failures;
     }
+}
+
+// Formats a double with the classic locale, so the diagnostic stays readable
+// even when the test itself runs under a locale that uses ',' as the decimal
+// separator (printf and %a are both locale dependent).
+std::string format_double(double value) {
+    std::ostringstream os;
+    os.imbue(std::locale::classic());
+    os << value;
+    return os.str();
 }
 
 void check_value(const char* text, double expected) {
@@ -253,8 +264,9 @@ int main() {
             for (const Case& c : cases) {
                 const double got = number(c.text);
                 if (got != c.expected) {
-                    std::printf("FAIL (es_ES.utf8): json_parse(\"%s\") = %.17g, expected %.17g\n",
-                                c.text, got, c.expected);
+                    std::printf("FAIL (es_ES.utf8): json_parse(\"%s\") = %s, expected %s\n",
+                                c.text, format_double(got).c_str(),
+                                format_double(c.expected).c_str());
                     ++failures;
                 }
             }
