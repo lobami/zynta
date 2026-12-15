@@ -8,7 +8,6 @@
 //   "1."    -> 1        "1.2.3" -> 1.2      "1e5e5" -> 100000
 // The parser now rejects every one of them with a positioned error, and every
 // valid number keeps the exact double it had before.
-#include <cassert>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -18,6 +17,8 @@
 using namespace zynta;
 
 namespace {
+
+int failures = 0;
 
 // Parses `text` and reports whether the parser rejected it.
 bool rejects(const std::string& text) {
@@ -34,11 +35,13 @@ bool rejects(const std::string& text) {
 // Parses `text` as a bare number and returns its value.
 double number(const std::string& text) {
     auto v = json_parse(text);
-    assert(v && v->kind == Value::Kind::Double);
+    if (!v || v->kind != Value::Kind::Double) {
+        std::printf("FAIL: json_parse(\"%s\") did not yield a number\n", text.c_str());
+        ++failures;
+        return 0.0;
+    }
     return json_as_double(v);
 }
-
-int failures = 0;
 
 void check_rejects(const char* text) {
     if (!rejects(text)) {
@@ -101,22 +104,28 @@ int main() {
 
     // A number may be followed by whitespace, ',', '}' or ']'.
     check_value("1 ", 1.0);
-    auto arr = json_parse("[1, 2, 3]");
-    assert(json_as_array(arr).size() == 3);
-    assert(json_as_double(json_as_array(arr)[2]) == 3.0);
 
-    // Numbers inside objects and arrays keep working.
+    // Numbers inside arrays and objects keep working.
+    auto arr = json_parse("[1, 2, 3]");
+    const auto& a = json_as_array(arr);
+    if (a.size() != 3 || json_as_double(a[2]) != 3.0) {
+        std::printf("FAIL: json_parse(\"[1, 2, 3]\") did not yield [1, 2, 3]\n");
+        ++failures;
+    }
+
     auto obj = json_parse(R"({"a":1,"b":-2.5,"c":[1e2,0.25]})");
-    auto& d = json_as_object(obj);
-    assert(json_as_double(d.at("a")) == 1.0);
-    assert(json_as_double(d.at("b")) == -2.5);
-    assert(json_as_double(json_as_array(d.at("c"))[0]) == 100.0);
-    assert(json_as_double(json_as_array(d.at("c"))[1]) == 0.25);
+    const auto& d = json_as_object(obj);
+    const auto& c = json_as_array(d.at("c"));
+    if (json_as_double(d.at("a")) != 1.0 || json_as_double(d.at("b")) != -2.5 ||
+        c.size() != 2 || json_as_double(c[0]) != 100.0 || json_as_double(c[1]) != 0.25) {
+        std::printf("FAIL: json_parse(\"{\\\"a\\\":1,...}\") did not yield the expected values\n");
+        ++failures;
+    }
 
     // --- the error still carries the byte offset -------------------------
     try {
-        json_parse("[01]");
-        std::printf("FAIL: json_parse(\"[01]\") should have been rejected\n");
+        json_parse("{\"n\":01}");
+        std::printf("FAIL: json_parse(\"{\\\"n\\\":01}\") should have been rejected\n");
         ++failures;
     } catch (const std::runtime_error& e) {
         std::string msg = e.what();

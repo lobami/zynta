@@ -7,7 +7,6 @@
 
 #include "zynta_json.h"
 
-#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -34,6 +33,10 @@ struct Parser {
     }
 
     bool eof() const { return pos >= len; }
+
+    // RFC 8259 numbers use exactly the ASCII digits '0'..'9'. Deliberately
+    // not std::isdigit, which honours the active C locale.
+    static bool is_digit(char c) { return c >= '0' && c <= '9'; }
     char peek() const { return data[pos]; }
     char next() {
         if (eof()) fail("unexpected end of input");
@@ -71,6 +74,12 @@ struct Parser {
         if (c == '"') return Value::make_string(parse_string());
         if (c == 't' || c == 'f') return parse_bool();
         if (c == 'n') return parse_null();
+        // A ']' or ',' here is a misplaced token (e.g. the trailing comma of
+        // "[1,]"), not a malformed number, so report it as such instead of
+        // blaming the number grammar.
+        if (c == ']' || c == ',' || c == '}') {
+            fail(std::string("unexpected character '") + c + "'");
+        }
         return Value::make_double(parse_number());
     }
 
@@ -201,10 +210,6 @@ struct Parser {
         // call json_as_int and round-trip through string parsing if needed.)
         const std::size_t start = pos;
 
-        auto is_digit = [&](char c) {
-            return std::isdigit(static_cast<unsigned char>(c)) != 0;
-        };
-
         // Reports the malformed token: everything scanned so far, plus the
         // run of number-ish characters that follows, so the message quotes
         // the whole offending token rather than just its first character.
@@ -228,6 +233,7 @@ struct Parser {
         if (eof() || !is_digit(peek())) invalid("expected a digit");
         if (peek() == '0') {
             ++pos;
+            if (!eof() && is_digit(peek())) invalid("leading zeros are not allowed");
         } else {
             while (!eof() && is_digit(peek())) ++pos;
         }
