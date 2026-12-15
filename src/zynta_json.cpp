@@ -7,18 +7,141 @@
 
 #include "zynta_json.h"
 
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <locale>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
+#include <type_traits>
+#include <utility>
 #include <vector>
+
+#if __has_include(<version>)
+#include <version>
+#endif
 
 namespace zynta {
 
 // ----- Parser state --------------------------------------------------------
 namespace {
+
+// ----- Locale independent number conversion --------------------------------
+
+// Outcome of converting an already validated RFC 8259 number token.
+enum class NumConv {
+    Ok,
+    OutOfRange,  // overflows the double range, or underflows to zero/subnormal
+    Invalid      // the conversion itself failed
+};
+
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+#define ZYNTA_JSON_HAS_FP_FROM_CHARS 1
+#endif
+
+#if defined(ZYNTA_JSON_HAS_FP_FROM_CHARS)
+// Detects whether std::from_chars really provides the floating point
+// overloads. libc++ only gained them in LLVM 20 and advertises the
+// integral-only feature test macro before that, so the macro alone is not
+// enough to decide.
+template <typename T>
+struct HasFpFromChars {
+    template <typename U>
+    static auto probe(int)
+        -> decltype(std::from_chars(std::declval<const char*>(),
+                                    std::declval<const char*>(),
+                                    std::declval<U&>(),
+                                    std::chars_format::general),
+                    std::true_type{});
+    template <typename>
+    static std::false_type probe(...);
+    static constexpr bool value = decltype(probe<T>(0))::value;
+};
+#endif
+
+// True when the significand of the token (the digits in front of the
+// exponent) holds a non-zero digit, i.e. when the value is not exactly zero.
+// Used to tell an underflow to zero apart from a genuine zero.
+inline bool significand_is_nonzero(const std::string& token) {
+    for (char c : token) {
+        if (c == 'e' || c == 'E') break;
+        if (c >= '1' && c <= '9') return true;
+    }
+    return false;
+}
+
+// Converts an already validated RFC 8259 number token into a double.
+//
+// std::stod honours the active LC_NUMERIC locale: under es_ES.utf8 "1.5"
+// parses as 1 and "0.1" as 0, so a valid JSON number silently turned into
+// the wrong value. std::from_chars is locale independent by definition, and
+// the fallback stream is imbued with the classic locale, which always uses
+// '.' as the decimal separator.
+//
+// The accepted set is the one std::stod produced: magnitudes that overflow
+// the double range, that underflow to zero, or that land on a subnormal are
+// rejected (glibc's strtod reports ERANGE for all three). Such a token is
+// valid RFC 8259 and simply does not fit in a double, so it is reported as
+// out of range rather than as an invalid number.
+template <bool UseFromChars>
+struct NumberConverter;
+
+template <>
+struct NumberConverter<true> {
+    // T is a template parameter so that the overload resolution for
+    // std::from_chars happens when this member is instantiated: on a
+    // toolchain without the floating point overloads this specialisation is
+    // never instantiated at all.
+    template <typename T>
+    static NumConv convert(const std::string& token, T& out) {
+        T value = T(0);
+        const char* first = token.data();
+        const char* last = first + token.size();
+        std::from_chars_result r =
+            std::from_chars(first, last, value, std::chars_format::general);
+        if (r.ec == std::errc::result_out_of_range) return NumConv::OutOfRange;
+        if (r.ec != std::errc{} || r.ptr != last) return NumConv::Invalid;
+        // from_chars happily returns subnormal magnitudes while the previous
+        // std::stod based conversion rejected them (ERANGE), so the accepted
+        // set is kept unchanged here.
+        if (std::fpclassify(value) == FP_SUBNORMAL) return NumConv::OutOfRange;
+        out = value;
+        return NumConv::Ok;
+    }
+};
+
+template <>
+struct NumberConverter<false> {
+    template <typename T>
+    static NumConv convert(const std::string& token, T& out) {
+        std::istringstream in(token);
+        in.imbue(std::locale::classic());
+        T value = T(0);
+        in >> value;
+        // The token already passed the grammar check, so a failed extraction
+        // can only mean that the value does not fit into a double.
+        if (in.fail()) return NumConv::OutOfRange;
+        // An underflow to zero is not always reported as a failure, so it is
+        // detected from the value itself.
+        if (value == T(0) && significand_is_nonzero(token)) return NumConv::OutOfRange;
+        if (std::fpclassify(value) == FP_SUBNORMAL) return NumConv::OutOfRange;
+        out = value;
+        return NumConv::Ok;
+    }
+};
+
+// Converts a validated number token, independently of the active locale.
+inline NumConv convert_number(const std::string& token, double& out) {
+#if defined(ZYNTA_JSON_HAS_FP_FROM_CHARS)
+    return NumberConverter<HasFpFromChars<double>::value>::convert(token, out);
+#else
+    return NumberConverter<false>::convert(token, out);
+#endif
+}
 
 struct Parser {
     const char* data = nullptr;
@@ -195,19 +318,22 @@ struct Parser {
         //   frac   = "." 1*DIGIT
         //   exp    = ("e" / "E") [ minus / plus ] 1*DIGIT
         //
-        // We scan the token ourselves instead of letting std::stod pick out a
-        // valid prefix: std::stod converts the longest prefix it understands
-        // and ignores the rest, so "1.2.3" used to parse as 1.2 and "1e5e5"
-        // as 100000 — a malformed number was accepted with the wrong value
-        // and no diagnostic at all. The scan below accepts exactly the
+        // We scan the token ourselves instead of letting a conversion routine
+        // pick out a valid prefix: std::stod converts the longest prefix it
+        // understands and ignores the rest, so "1.2.3" used to parse as 1.2 and
+        // "1e5e5" as 100000 — a malformed number was accepted with the wrong
+        // value and no diagnostic at all. The scan below accepts exactly the
         // grammar above and stops at the first character that cannot extend
         // it; the terminator check then rejects anything that may not follow
-        // a number. Conversion stays on std::stod so valid numbers keep the
-        // exact double they had before.
+        // a number.
         //
-        // We don't try to detect integer overflow; if the user cares, they
-        // should keep integers in a safe range. (For 64-bit ints, callers can
-        // call json_as_int and round-trip through string parsing if needed.)
+        // The conversion that follows is locale independent (see
+        // convert_number) and keeps the accepted set of the previous
+        // std::stod based implementation: magnitudes that overflow the double
+        // range, that underflow to zero, or that land on a subnormal are
+        // rejected. Such a token is valid RFC 8259, it just does not fit in a
+        // double, and that is reported as "number out of range" instead of as
+        // an invalid number.
         const std::size_t start = pos;
 
         // Reports the malformed token: everything scanned so far, plus the
@@ -262,11 +388,16 @@ struct Parser {
         }
 
         const std::string n(data + start, pos - start);
-        try {
-            return std::stod(n);
-        } catch (...) {
+        double value = 0.0;
+        const NumConv conv = convert_number(n, value);
+        if (conv == NumConv::OutOfRange) {
+            // The token is valid RFC 8259, it does not fit into a double.
+            fail("number out of range: '" + n + "'");
+        }
+        if (conv == NumConv::Invalid) {
             fail("invalid number '" + n + "'");
         }
+        return value;
     }
 };
 

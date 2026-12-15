@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 # 1. Build everything
-make build CXX="${CXX:-clang++}" >/dev/null
+make build >/dev/null
 
 # 2. Smoke test the C++ server (hello_cpp) with curl
 ./hello_cpp 127.0.0.1 8765 &
