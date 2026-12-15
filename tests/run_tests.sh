@@ -25,6 +25,12 @@ if [[ -z "$CXX_BIN" ]] || ! command -v "$CXX_BIN" >/dev/null 2>&1; then
 fi
 CXX_BIN="${CXX_BIN:-g++}"
 
+# Export the resolved compiler so the build and the unit tests below are
+# compiled by the very same toolchain. Without this, `make build` would use
+# its own idea of CXX while the test binaries used $CXX_BIN, so the tests
+# could exercise a different standard library than the one under test.
+export CXX="$CXX_BIN"
+
 # 1. Build everything
 make build >/dev/null
 
@@ -107,6 +113,15 @@ fi
 # 4b. JSON number-parsing regression tests (RFC 8259 number grammar)
 "$CXX_BIN" -std=c++17 -O2 -Iinclude tests/test_json_numbers.cpp src/zynta_json.o -o /tmp/zynta_test_json_numbers
 /tmp/zynta_test_json_numbers
+
+# 4c. The same number tests against the classic-locale fallback converter.
+# On toolchains that provide the floating point std::from_chars overloads the
+# fallback is never selected, so it would otherwise go untested. The source
+# is compiled separately here (instead of reusing src/zynta_json.o) so the
+# shared object used by the other binaries stays intact.
+"$CXX_BIN" -std=c++17 -O2 -Iinclude -DZYNTA_JSON_FORCE_FALLBACK \
+    tests/test_json_numbers.cpp src/zynta_json.cpp -o /tmp/zynta_test_json_numbers_fallback
+/tmp/zynta_test_json_numbers_fallback
 
 # 5. No-vis stdlib smoke: dict literal works as the zynta body type
 NOVIS="${NOVIS_DIR:-../novis}/novis"
