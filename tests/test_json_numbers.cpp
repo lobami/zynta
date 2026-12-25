@@ -164,6 +164,17 @@ int main() {
     check_rejects_with("01", "invalid number");
     check_rejects_with("1.2.3", "invalid number");
 
+    // --- word-like offending tokens are quoted in full -------------------
+    // The diagnostic used to cut the token off after its first character
+    // ("Infinity" -> "invalid number 'I'"), which made it impossible to
+    // tell what was actually rejected.
+    check_rejects_with("Infinity", "invalid number 'Infinity'");
+    check_rejects_with("-Infinity", "invalid number '-Infinity'");
+    check_rejects_with("NaN", "invalid number 'NaN'");
+    check_rejects_with("inf", "invalid number 'inf'");
+    check_rejects_with("1e5e5", "invalid number '1e5e5'");
+    check_rejects_with("0x1", "invalid number '0x1'");
+
     // Numbers that just fit into a double are still accepted.
     check_value("2.2250738585072014e-308", 2.2250738585072014e-308);
     check_value("1.7976931348623157e308", 1.7976931348623157e308);

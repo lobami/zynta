@@ -16,6 +16,13 @@
 CXX      ?= clang++
 CXXFLAGS ?= -std=c++17 -Wall -Wextra -O2 -Iinclude
 
+# Extra flags for the JSON parser only. Setting this to
+# -DZYNTA_JSON_FORCE_FALLBACK builds the parser without the floating point
+# std::from_chars overloads, so the classic-locale fallback converter is the
+# one that gets exercised. The test suite uses it to cover that path on
+# toolchains where from_chars is available.
+JSON_CXXFLAGS ?=
+
 NOVIS_DIR ?= ../novis
 NOVIS     ?= $(NOVIS_DIR)/novis
 
@@ -39,6 +46,11 @@ build: libzynta.a hello_cpp rest_api bin/zynta
 # Compile a single .cpp into .o
 %.o: src/%.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
+
+# The JSON parser gets its own rule so that JSON_CXXFLAGS can select an
+# alternative conversion strategy without affecting the other sources.
+src/zynta_json.o: src/zynta_json.cpp include/zynta_json.h
+	$(CXX) $(CXXFLAGS) $(JSON_CXXFLAGS) -c -o $@ $<
 
 # Bundle the implementation files into a static library. We use an explicit
 # ar invocation because Make's default ar rule has portability issues.

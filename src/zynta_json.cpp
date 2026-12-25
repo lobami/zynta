@@ -43,6 +43,16 @@ enum class NumConv {
 #define ZYNTA_JSON_HAS_FP_FROM_CHARS 1
 #endif
 
+// Escape hatch for the test suite: define ZYNTA_JSON_FORCE_FALLBACK to build
+// the parser without the floating point std::from_chars overloads, so the
+// classic-locale std::istringstream converter is the one that gets exercised.
+// The macro has to be undefined *before* the probe below is declared,
+// otherwise NumberConverter<true> would still be instantiated and the
+// fallback would never be selected.
+#if defined(ZYNTA_JSON_FORCE_FALLBACK) && defined(ZYNTA_JSON_HAS_FP_FROM_CHARS)
+#undef ZYNTA_JSON_HAS_FP_FROM_CHARS
+#endif
+
 #if defined(ZYNTA_JSON_HAS_FP_FROM_CHARS)
 // Detects whether std::from_chars really provides the floating point
 // overloads. libc++ only gained them in LLVM 20 and advertises the
@@ -128,8 +138,19 @@ struct NumberConverter<false> {
         T value = T(0);
         in >> value;
         // The token already passed the grammar check, so a failed extraction
-        // can only mean that the value does not fit into a double.
+        // can only mean that the value does not fit into a double. This has
+        // to be checked before the consumption check below: an overflowing
+        // extraction is allowed to leave the stream in an arbitrary state.
         if (in.fail()) return NumConv::OutOfRange;
+        // The conversion has to consume the whole token. A leftover
+        // character means the stream stopped early, i.e. the token is not a
+        // number at all. in_avail() is used instead of the eofbit because
+        // an implementation is not required to set eofbit once the last
+        // character has been read.
+        if (in.rdbuf()->in_avail() != 0) return NumConv::Invalid;
+        // An implementation that saturates to +/-infinity instead of
+        // failing the extraction still has to be reported as out of range.
+        if (std::fpclassify(value) == FP_INFINITE) return NumConv::OutOfRange;
         // An underflow to zero is not always reported as a failure, so it is
         // detected from the value itself.
         if (value == T(0) && significand_is_nonzero(token)) return NumConv::OutOfRange;
@@ -165,6 +186,13 @@ struct Parser {
     // RFC 8259 numbers use exactly the ASCII digits '0'..'9'. Deliberately
     // not std::isdigit, which honours the active C locale.
     static bool is_digit(char c) { return c >= '0' && c <= '9'; }
+
+    // ASCII letters only. Used to quote a whole word-like offending token
+    // ("Infinity", "NaN") in the diagnostic, without pulling in the locale
+    // dependent <cctype> classification.
+    static bool is_alpha(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    }
     char peek() const { return data[pos]; }
     char next() {
         if (eof()) fail("unexpected end of input");
@@ -348,9 +376,13 @@ struct Parser {
             std::size_t e = pos;
             if (e < len) {
                 ++e;
-                while (e < len && (is_digit(data[e]) || data[e] == '.' ||
-                                   data[e] == 'e' || data[e] == 'E' ||
-                                   data[e] == '+' || data[e] == '-')) {
+                // The scan also covers ASCII letters, so a word-like token
+                // ("Infinity", "NaN", "inf") is quoted in full instead of
+                // being cut off after its first character.
+                while (e < len && (is_digit(data[e]) || is_alpha(data[e]) ||
+                                   data[e] == '.' || data[e] == 'e' ||
+                                   data[e] == 'E' || data[e] == '+' ||
+                                   data[e] == '-')) {
                     ++e;
                 }
             }
