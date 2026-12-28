@@ -126,6 +126,12 @@ int main() {
         check(server->bound_address().empty(),
               "a failed run must not report the address of the earlier run, got '" +
                   server->bound_address() + "'");
+        // The port was stale in the same way: a caller that polls
+        // bound_port() to see whether the server is up would see the port of
+        // the earlier run and conclude that a failed run had bound.
+        check(server->bound_port() == 0,
+              "a failed run must not report the port of the earlier run, got " +
+                  std::to_string(server->bound_port()));
     }
 
     if (failures == 0) {

@@ -81,6 +81,29 @@ inline std::string trim(const std::string& s) {
     return s.substr(b, e - b);
 }
 
+// True when the line is a section header this reader understands: a bare
+// name in brackets, like "[server]". The name may hold letters, digits,
+// '_', '-' and '.'; everything else (a quoted name, a nested bracket, an
+// array of tables) is rejected, because a header that is not understood
+// would silently take the settings under it with it.
+inline bool is_bare_section_header(const std::string& line) {
+    if (line.size() < 3 || line.front() != '[' || line.back() != ']') {
+        return false;
+    }
+    const std::string name = trim(line.substr(1, line.size() - 2));
+    if (name.empty()) return false;
+    // A dot separates the parts of a dotted name ("a.b" is a section of
+    // its own), so it is allowed inside the name - but not at either end,
+    // where it would name an empty part.
+    if (name.front() == '.' || name.back() == '.') return false;
+    for (char c : name) {
+        const bool ok = std::isalnum(static_cast<unsigned char>(c)) ||
+                        c == '_' || c == '-' || c == '.';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 // Strip a trailing `# comment` from a line. A `#` inside a quoted string
 // is not a comment, so the quotes are honoured while scanning.
 inline std::string strip_comment(const std::string& line) {
@@ -195,14 +218,15 @@ inline ConfigResult parse_config(const std::string& text, Config* out) {
         if (!line.empty()) {
             if (line.front() == '[') {
                 // A section header is a bare name in brackets: "[server]".
-                // An array of tables ("[[server]]") and a quoted name
-                // ("["server"]") are not part of the subset this reader
-                // supports, and silently treating them as an unknown
-                // section would drop every setting under them - the
-                // server would then serve on an address the file never
-                // asked for.
-                if (line.back() != ']' || line.size() < 3 ||
-                    line[1] == '[' || line[1] == '"' || line[1] == '\'') {
+                // Anything else - an array of tables ("[[server]]"), a
+                // quoted name ("["server"]"), a stray bracket
+                // ("[server]]", "[server][db]") - is not part of the
+                // subset this reader supports. Silently treating such a
+                // header as an unknown section would drop every setting
+                // under it, and the server would then serve on an
+                // address the file never asked for. So the whole header
+                // is checked, not just its first and last character.
+                if (!is_bare_section_header(line)) {
                     result.ok = false;
                     result.message = "line " + std::to_string(line_no) +
                                      ": malformed section header";

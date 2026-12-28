@@ -30,6 +30,8 @@ static void check_eq(const std::string& got, const std::string& want,
     }
 }
 
+
+
 int main() {
     // 1. A complete project file.
     {
@@ -182,6 +184,43 @@ int main() {
             "[\"server\"]\nport = 8080\n",
             &cfg);
         check(!res.ok, "a quoted section header is rejected");
+    }
+    // The interior of the header has to be checked as well, not only its
+    // first and last character: "[server]]" and "[server][db]" would
+    // otherwise be taken as an unknown section, and every setting under
+    // them would be dropped - the server would then bind an address the
+    // file never asked for.
+    {
+        zynta::Config cfg;
+        zynta::ConfigResult res = zynta::parse_config(
+            "[server]]\nport = 18921\n",
+            &cfg);
+        check(!res.ok, "a header with a stray bracket is rejected");
+        check(res.message.find("line 1") != std::string::npos,
+              "the error names the line: " + res.message);
+    }
+    {
+        zynta::Config cfg;
+        zynta::ConfigResult res = zynta::parse_config(
+            "[server][db]\nport = 18921\n",
+            &cfg);
+        check(!res.ok, "a header with two sections is rejected");
+    }
+    {
+        zynta::Config cfg;
+        zynta::ConfigResult res = zynta::parse_config(
+            "[server.]\nport = 18921\n",
+            &cfg);
+        check(!res.ok, "a header with a trailing dot is rejected");
+    }
+    // A header that is a bare name is fine, including one with a dot in
+    // it (the section "a.b" is a section of its own).
+    {
+        zynta::Config cfg;
+        zynta::ConfigResult res = zynta::parse_config(
+            "[a.b]\nc = 2\n",
+            &cfg);
+        check(res.ok, "a dotted section name is accepted: " + res.message);
     }
 
     // 11. A port that is far too large is out of range, not "not a

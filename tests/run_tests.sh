@@ -234,6 +234,63 @@ TOML
         exit 1
     fi
 
+    # 6b2. A port too large to be a number is out of range, and the
+    #      message says so: the user has to look at the value, not for a
+    #      typo.
+    cat >"$PROJECT_DIR/zynta.toml" <<'TOML'
+[server]
+port = 99999999999999999999
+TOML
+    if ( cd "$PROJECT_DIR" && PATH="$(dirname "$NOVIS_ABS"):$PATH" "$ROOT/bin/zynta" dev ) \
+        >/tmp/zynta_dev_range_config.log 2>&1; then
+        echo "zynta dev should refuse to start with a port out of range" >&2
+        cat /tmp/zynta_dev_range_config.log >&2
+        exit 1
+    fi
+    if ! grep -q "65535" /tmp/zynta_dev_range_config.log; then
+        echo "zynta dev did not report the valid port range:" >&2
+        cat /tmp/zynta_dev_range_config.log >&2
+        exit 1
+    fi
+
+    # 6b3. A section header the reader does not support is a loud error.
+    #      Treating it as an unknown section would drop every setting
+    #      under it, and the server would bind an address the file never
+    #      asked for.
+    cat >"$PROJECT_DIR/zynta.toml" <<'TOML'
+[[server]]
+port = 18921
+TOML
+    if ( cd "$PROJECT_DIR" && PATH="$(dirname "$NOVIS_ABS"):$PATH" "$ROOT/bin/zynta" dev ) \
+        >/tmp/zynta_dev_array_config.log 2>&1; then
+        echo "zynta dev should refuse to start with an unsupported section header" >&2
+        cat /tmp/zynta_dev_array_config.log >&2
+        exit 1
+    fi
+    if ! grep -q "malformed section header" /tmp/zynta_dev_array_config.log; then
+        echo "zynta dev did not report the malformed section header:" >&2
+        cat /tmp/zynta_dev_array_config.log >&2
+        exit 1
+    fi
+
+    # 6b4. The same key twice is a mistake, not a silent override.
+    cat >"$PROJECT_DIR/zynta.toml" <<'TOML'
+[server]
+port = 18921
+port = 18922
+TOML
+    if ( cd "$PROJECT_DIR" && PATH="$(dirname "$NOVIS_ABS"):$PATH" "$ROOT/bin/zynta" dev ) \
+        >/tmp/zynta_dev_dup_config.log 2>&1; then
+        echo "zynta dev should refuse to start with a duplicated key" >&2
+        cat /tmp/zynta_dev_dup_config.log >&2
+        exit 1
+    fi
+    if ! grep -q "duplicate key" /tmp/zynta_dev_dup_config.log; then
+        echo "zynta dev did not report the duplicated key:" >&2
+        cat /tmp/zynta_dev_dup_config.log >&2
+        exit 1
+    fi
+
     # 6c. A zynta.toml that is not a regular file is a loud error. It
     #     used to be read as an empty file, and an empty file is a valid
     #     project file with no settings - so the server started on the
@@ -253,7 +310,36 @@ TOML
     fi
     rm -rf "$PROJECT_DIR/zynta.toml"
 
-    # 6d. Without a project file the app keeps the address in its source.
+    # 6d. The host from the project file reaches the child too, not
+    #      only the port. The app source asks for 127.0.0.1, the file asks
+    #      for 127.0.0.2 (both are loopback addresses), so the two can be
+    #      told apart.
+    cat >"$PROJECT_DIR/zynta.toml" <<'TOML'
+[server]
+host = "127.0.0.2"
+port = 18921
+TOML
+    setsid bash -c 'cd "$PROJECT_DIR" && PATH="$(dirname "$NOVIS_ABS"):$PATH" "$ROOT/bin/zynta" dev' \
+        >/tmp/zynta_dev_host_config.log 2>&1 &
+    DEV_PID=$!
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        if curl -s --max-time 1 http://127.0.0.2:18921/ >/dev/null 2>&1; then break; fi
+        sleep 0.5
+    done
+    got="$(curl -s --max-time 2 http://127.0.0.2:18921/)"
+    if [[ "$got" != *'"ok":true'* ]]; then
+        echo "zynta dev did not serve on the zynta.toml host 127.0.0.2: $got" >&2
+        cat /tmp/zynta_dev_host_config.log >&2
+        exit 1
+    fi
+    if curl -s --max-time 1 http://127.0.0.1:18921/ >/dev/null 2>&1; then
+        echo "zynta dev still answers on the host from the app source" >&2
+        exit 1
+    fi
+    kill -- -$DEV_PID 2>/dev/null || kill $DEV_PID 2>/dev/null || true
+    wait $DEV_PID 2>/dev/null || true
+
+    # 6e. Without a project file the app keeps the address in its source.
     rm -f "$PROJECT_DIR/zynta.toml"
     setsid bash -c 'cd "$PROJECT_DIR" && PATH="$(dirname "$NOVIS_ABS"):$PATH" "$ROOT/bin/zynta" dev' \
         >/tmp/zynta_dev_no_config.log 2>&1 &

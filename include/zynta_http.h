@@ -51,6 +51,9 @@ typedef int socklen_t;
 #define ZYNTA_SOCK_ETIMEDOUT WSAETIMEDOUT
 #define ZYNTA_SHUT_WR SD_SEND
 #define ZYNTA_SEND_FLAGS 0
+// gai_strerror() does not exist on Windows; the WSA variant is spelled
+// differently there.
+#define ZYNTA_GAI_STRERROR(rc) gai_strerrorA(rc)
 #else
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -65,6 +68,7 @@ typedef int socklen_t;
 #define ZYNTA_SOCK_EAGAIN EAGAIN
 #define ZYNTA_SOCK_ETIMEDOUT ETIMEDOUT
 #define ZYNTA_SHUT_WR SHUT_WR
+#define ZYNTA_GAI_STRERROR(rc) ::gai_strerror(rc)
 // Never let a write to a peer that already went away raise SIGPIPE and
 // kill the whole server process.
 #ifdef MSG_NOSIGNAL
@@ -394,13 +398,14 @@ public:
     // Bind to host:port and serve until stop() is called. Blocks the
     // current thread. Throws std::runtime_error on bind/listen failure.
     void run(const std::string& host, int port) {
-        // A previous run() may have left an address behind. Clear it, so a
-        // run that fails before it binds does not report the address of an
-        // earlier, unrelated listener.
+        // A previous run() may have left an address and a port behind.
+        // Clear both, so a run that fails before it binds does not report
+        // the address or the port of an earlier, unrelated listener.
         {
             std::lock_guard<std::mutex> lock(bound_mutex_);
             bound_address_.clear();
         }
+        bound_port_.store(0, std::memory_order_release);
         // The address is resolved before the socket is created: a host
         // that cannot be resolved must not leave a half-open socket
         // behind.
@@ -426,7 +431,7 @@ public:
             if (rc != 0 || resolved == nullptr) {
                 if (resolved) ::freeaddrinfo(resolved);
                 throw std::runtime_error("cannot resolve host '" + host + "': " +
-                                         ::gai_strerror(rc));
+                                         ZYNTA_GAI_STRERROR(rc));
             }
             addr.sin_addr =
                 reinterpret_cast<sockaddr_in*>(resolved->ai_addr)->sin_addr;

@@ -22,6 +22,12 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <sys/wait.h>
+#endif
+
 #include "zynta_config.h"
 
 namespace fs = std::filesystem;
@@ -50,6 +56,21 @@ void write_file(const fs::path& path, const std::string& body) {
     std::ofstream f(path);
     if (!f) die("cannot write " + path.string());
     f << body;
+}
+
+// The exit code of a child that was waited for. std::system() hands
+// back the wait status, whose low byte holds the exit code and whose next
+// byte holds the signal; taking the status as an int would report a failed
+// server as a success (exit 0), which is exactly the failure a command
+// like this should surface.
+int exit_status_of(int status) {
+#ifdef _WIN32
+    return status & 0xff;
+#else
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return status;
+#endif
 }
 
 // Set an environment variable for this process (and therefore for the
@@ -225,15 +246,36 @@ int cmd_dev(int /*argc*/, char** /*argv*/) {
             set_env("ZYNTA_DB_URL", config.db.url);
         }
         if (config.server.has_host || config.server.has_port) {
-            std::string host = config.server.has_host ? config.server.host : "127.0.0.1";
-            int port = config.server.has_port ? config.server.port : 8080;
-            address = "http://" + host + ":" + std::to_string(port);
+            // Only say what the file really fixes. When the file sets the
+            // host but not the port, the server still binds the port from
+            // the app source - printing a made up port would send the
+            // user to an address that is not served.
+            std::string what;
+            if (config.server.has_host) what = "host " + config.server.host;
+            if (config.server.has_port) {
+                if (!what.empty()) what += ", ";
+                what += "port " + std::to_string(config.server.port);
+            }
+            if (config.server.has_host && config.server.has_port) {
+                address = "http://" + config.server.host + ":" +
+                          std::to_string(config.server.port);
+            } else {
+                address = what + " (the rest from app.zynta)";
+            }
         }
     }
 
     say("starting zynta dev server on " + address +
         " (novis zynta-serve app.zynta)");
-    return std::system("novis zynta-serve app.zynta");
+    // std::system() returns the wait status, not the exit code: the low
+    // byte holds the exit code, the next byte the signal. Truncating that
+    // to an int would report a failed server as a success (exit 0), which
+    // is exactly the failure this command should surface.
+    const int status = std::system("novis zynta-serve app.zynta");
+    if (status == -1) {
+        die("could not run 'novis zynta-serve app.zynta'");
+    }
+    return exit_status_of(status);
 }
 
 int cmd_build(int argc, char** argv) {
