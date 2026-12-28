@@ -357,6 +357,12 @@ TOML
     #      binds, not only the port. The app source asks for 127.0.0.1 and
     #      the file asks for "localhost", so the two are told apart by the
     #      address the server reports.
+    #      Unlike the earlier 127.0.0.2 case this one cannot check that
+    #      the source address is not served: "localhost" and 127.0.0.1 are
+    #      the same address. What is left of that check is covered by 6d
+    #      (the host reaches the child) and 6f (the source address is
+    #      served when there is no project file). The address the server
+    #      really binds is pinned by tests/test_http_host.cpp.
     cat >"$PROJECT_DIR/zynta.toml" <<'TOML'
 [server]
 host = "localhost"
@@ -406,6 +412,10 @@ TOML
     # 6g. The build command reports the exit code of the compiler it ran.
     #      A build that fails must not look like a success, so the raw
     #      wait status of the child is turned into the child's exit code.
+    #      The stand-in has to be found before the real compiler, and the
+    #      app.zynta written above has to stay in the project directory:
+    #      without it the command stops with "no app.zynta in current
+    #      directory" and exits 1, which is not the exit code under test.
     mkdir -p "$PROJECT_DIR/buildshim"
     cat >"$PROJECT_DIR/buildshim/novis" <<'SHIM'
 #!/bin/sh
