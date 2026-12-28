@@ -77,6 +77,8 @@ int main() {
         check(!err.empty(), "a failing query leaves an error message");
         check(err.find("no such table") != std::string::npos,
               "the error message names the missing table: " + err);
+        check(packed == nullptr,
+              "a failed query returns no result, not an empty row set");
         if (packed) {
             delete static_cast<zynta::ValuePtr*>(packed);
         }

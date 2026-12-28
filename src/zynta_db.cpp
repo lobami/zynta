@@ -365,7 +365,12 @@ extern "C" void* zynta_db_query_impl(void* handle, const char* sql) {
     // A failing statement leaves its message on the connection. The
     // previous code only looked at ok(), which stays true for a live
     // connection, so SQL errors were silently dropped.
-    if (!box->conn->error().empty()) box->last_error = box->conn->error();
+    if (!box->conn->error().empty()) {
+        box->last_error = box->conn->error();
+        // No result for a failed statement: a caller that ignores the
+        // error must not mistake the failure for a query with no rows.
+        return nullptr;
+    }
     // Pack the rows into a single ValuePtr and return as void*. The
     // novis-side builtin (call_zynta_db_query in src/evaluator.h) moves
     // it into a stack Value and frees the heap pointer.
