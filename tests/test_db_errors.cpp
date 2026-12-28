@@ -96,9 +96,21 @@ int main() {
     zynta_db_exec_impl(conn, "CREATE TABLE t2(id INTEGER)");
     check(read_error(conn).empty(), "a later successful statement clears the error");
 
+    // ---- 5. the row count belongs to the statement that ran -------------
+    // sqlite3_changes() is stale for statements that are not DML, so a
+    // CREATE TABLE used to report the count of the statement before it.
+    {
+        int64_t inserted = zynta_db_exec_impl(conn, "INSERT INTO t(id, name) VALUES (3, 'carol')");
+        check(inserted == 1, "an INSERT reports one changed row");
+        int64_t ddl = zynta_db_exec_impl(conn, "CREATE TABLE t3(id INTEGER)");
+        check(ddl == 0, "a CREATE TABLE reports no changed row");
+        int64_t updated = zynta_db_exec_impl(conn, "UPDATE t SET name = 'x' WHERE id = 1");
+        check(updated == 1, "an UPDATE reports the changed row");
+    }
+
     zynta_db_close_impl(conn);
 
-    // ---- 5. a connection that cannot be opened reports why --------------
+    // ---- 6. a connection that cannot be opened reports why --------------
     void* bad = zynta_db_connect_impl("sqlite:///nonexistent-directory/zynta.db");
     check(bad != nullptr, "a failed connect still returns a handle to read the error from");
     {
@@ -109,7 +121,7 @@ int main() {
     }
     zynta_db_close_impl(bad);
 
-    // ---- 6. an unsupported URL scheme is reported ------------------------
+    // ---- 7. an unsupported URL scheme is reported ------------------------
     void* unsupported = zynta_db_connect_impl("mongodb://localhost/db");
     check(unsupported != nullptr, "an unsupported scheme still returns a handle");
     {
@@ -120,7 +132,7 @@ int main() {
     }
     zynta_db_close_impl(unsupported);
 
-    // ---- 7. the error buffer contract ------------------------------------
+    // ---- 8. the error buffer contract ------------------------------------
     {
         void* h = zynta_db_connect_impl("sqlite://:memory:");
         check(h != nullptr, "in-memory connect works");

@@ -84,13 +84,19 @@ public:
     int64_t exec(const std::string& sql) override {
         if (!ok()) return -1;
         err_.clear();
+        // sqlite3_changes() reports the rows changed by the last
+        // INSERT/UPDATE/DELETE, so for a statement that is not DML it
+        // is stale: a CREATE TABLE would report the count of the
+        // statement before it. The delta of the connection-wide counter
+        // is the number of rows this statement changed (0 for DDL).
+        int before = sqlite3_total_changes(db_);
         char* errmsg = nullptr;
         if (sqlite3_exec(db_, sql.c_str(), nullptr, nullptr, &errmsg) != SQLITE_OK) {
             err_ = errmsg ? errmsg : "unknown error";
             sqlite3_free(errmsg);
             return -1;
         }
-        return sqlite3_changes(db_);
+        return static_cast<int64_t>(sqlite3_total_changes(db_) - before);
     }
 
 private:
