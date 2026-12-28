@@ -38,13 +38,15 @@ public:
     DbResult query(const std::string& sql) override {
         DbResult rows;
         if (!ok()) return rows;
+        err_.clear();
         sqlite3_stmt* stmt = nullptr;
         if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
             err_ = sqlite3_errmsg(db_);
             return rows;
         }
         int cols = sqlite3_column_count(stmt);
-        while (sqlite3_step(stmt) == SQLITE_ROW) {
+        int rc = SQLITE_OK;
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
             Dict row;
             for (int i = 0; i < cols; ++i) {
                 const char* name = sqlite3_column_name(stmt, i);
@@ -72,12 +74,16 @@ public:
             }
             rows.push_back(std::move(row));
         }
+        if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
+            err_ = sqlite3_errmsg(db_);
+        }
         sqlite3_finalize(stmt);
         return rows;
     }
 
     int64_t exec(const std::string& sql) override {
         if (!ok()) return -1;
+        err_.clear();
         char* errmsg = nullptr;
         if (sqlite3_exec(db_, sql.c_str(), nullptr, nullptr, &errmsg) != SQLITE_OK) {
             err_ = errmsg ? errmsg : "unknown error";
@@ -114,6 +120,7 @@ public:
     DbResult query(const std::string& sql) override {
         DbResult rows;
         if (!ok()) return rows;
+        err_.clear();
         PGresult* res = PQexec(conn_, sql.c_str());
         if (!res || PQresultStatus(res) != PGRES_TUPLES_OK) {
             err_ = res ? PQresultErrorMessage(res) : PQerrorMessage(conn_);
@@ -142,6 +149,7 @@ public:
 
     int64_t exec(const std::string& sql) override {
         if (!ok()) return -1;
+        err_.clear();
         PGresult* res = PQexec(conn_, sql.c_str());
         if (!res) return -1;
         auto status = PQresultStatus(res);
@@ -211,6 +219,7 @@ public:
     DbResult query(const std::string& sql) override {
         DbResult rows;
         if (!ok()) return rows;
+        err_.clear();
         if (mysql_query(conn_, sql.c_str()) != 0) {
             err_ = mysql_error(conn_);
             return rows;
@@ -240,6 +249,7 @@ public:
 
     int64_t exec(const std::string& sql) override {
         if (!ok()) return -1;
+        err_.clear();
         if (mysql_query(conn_, sql.c_str()) != 0) {
             err_ = mysql_error(conn_);
             return -1;
@@ -255,27 +265,52 @@ private:
 
 // ---- Factory --------------------------------------------------------------
 
-std::unique_ptr<DbConnection> db_connect(const std::string& url) {
+std::unique_ptr<DbConnection> db_connect(const std::string& url,
+                                         std::string* error) {
+    auto fail = [&](const std::string& msg) -> std::unique_ptr<DbConnection> {
+        if (error) *error = msg;
+        return nullptr;
+    };
     if (url.rfind("sqlite://", 0) == 0) {
         std::string path = url.substr(9);
-        return std::make_unique<SqliteConn>(path);
+        auto conn = std::make_unique<SqliteConn>(path);
+        if (!conn->ok()) {
+            if (error) *error = conn->error();
+            return nullptr;
+        }
+        if (error) error->clear();
+        return conn;
     }
     if (url.rfind("postgresql://", 0) == 0 ||
         url.rfind("postgres://",   0) == 0) {
 #ifdef ZYNTA_HAS_POSTGRES
-        return std::make_unique<PgConn>(url);
+        auto conn = std::make_unique<PgConn>(url);
+        if (!conn->ok()) {
+            if (error) *error = conn->error();
+            return nullptr;
+        }
+        if (error) error->clear();
+        return conn;
 #else
-        return nullptr;  // zynta was built without libpq
+        return fail("this zynta build has no PostgreSQL support "
+                    "(rebuild with libpq headers available)");
 #endif
     }
     if (url.rfind("mysql://", 0) == 0) {
 #ifdef ZYNTA_HAS_MYSQL
-        return std::make_unique<MyConn>(url);
+        auto conn = std::make_unique<MyConn>(url);
+        if (!conn->ok()) {
+            if (error) *error = conn->error();
+            return nullptr;
+        }
+        if (error) error->clear();
+        return conn;
 #else
-        return nullptr;
+        return fail("this zynta build has no MySQL support "
+                    "(rebuild with mysql_config available)");
 #endif
     }
-    return nullptr;  // unknown scheme
+    return fail("unsupported database url scheme: '" + url + "'");
 }
 
 } // namespace zynta
@@ -290,21 +325,34 @@ struct ConnBox {
 }  // namespace
 
 extern "C" void* zynta_db_connect_impl(const char* url) {
-    if (!url) return nullptr;
     auto* box = new ConnBox();
-    box->conn = zynta::db_connect(url);
+    if (!url || !*url) {
+        box->last_error = "no database url given";
+        return box;
+    }
+    std::string error;
+    box->conn = zynta::db_connect(url, &error);
     if (!box->conn) {
-        box->last_error = "unsupported or unparseable db url";
-        return box;  // caller checks error
+        box->last_error = error.empty()
+            ? std::string("could not open database: ") + url
+            : error;
     }
     return box;
 }
 
 extern "C" void* zynta_db_query_impl(void* handle, const char* sql) {
     auto* box = static_cast<ConnBox*>(handle);
-    if (!box || !box->conn) return nullptr;
+    if (!box) return nullptr;
+    box->last_error.clear();
+    if (!box->conn) {
+        box->last_error = "the database connection is not open";
+        return nullptr;
+    }
     auto rows = box->conn->query(sql ? sql : "");
-    if (!box->conn->ok()) box->last_error = box->conn->error();
+    // A failing statement leaves its message on the connection. The
+    // previous code only looked at ok(), which stays true for a live
+    // connection, so SQL errors were silently dropped.
+    if (!box->conn->error().empty()) box->last_error = box->conn->error();
     // Pack the rows into a single ValuePtr and return as void*. The
     // novis-side builtin (call_zynta_db_query in src/evaluator.h) moves
     // it into a stack Value and frees the heap pointer.
@@ -319,9 +367,14 @@ extern "C" void* zynta_db_query_impl(void* handle, const char* sql) {
 
 extern "C" int64_t zynta_db_exec_impl(void* handle, const char* sql) {
     auto* box = static_cast<ConnBox*>(handle);
-    if (!box || !box->conn) return -1;
+    if (!box) return -1;
+    box->last_error.clear();
+    if (!box->conn) {
+        box->last_error = "the database connection is not open";
+        return -1;
+    }
     int64_t r = box->conn->exec(sql ? sql : "");
-    if (!box->conn->ok()) box->last_error = box->conn->error();
+    if (!box->conn->error().empty()) box->last_error = box->conn->error();
     return r;
 }
 
@@ -330,11 +383,17 @@ extern "C" void zynta_db_close_impl(void* handle) {
     delete static_cast<ConnBox*>(handle);
 }
 
-extern "C" char* zynta_db_error_impl(void* handle) {
-    if (!handle) return nullptr;
+extern "C" int64_t zynta_db_error_impl(void* handle, char* buf, int64_t cap) {
+    if (!handle || !buf || cap <= 0) return 0;
     auto* box = static_cast<ConnBox*>(handle);
     const std::string& s = box->last_error;
-    char* out = (char*)std::malloc(s.size() + 1);
-    std::memcpy(out, s.c_str(), s.size() + 1);
-    return out;
+    if (s.empty()) {
+        buf[0] = '\0';
+        return 0;
+    }
+    int64_t len = static_cast<int64_t>(s.size());
+    int64_t copy = len < cap - 1 ? len : cap - 1;
+    std::memcpy(buf, s.data(), static_cast<std::size_t>(copy));
+    buf[copy] = '\0';
+    return len;
 }

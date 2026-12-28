@@ -8,8 +8,14 @@
 // the matching implementation. Each backend implements three functions:
 //
 //   * zynta_db_connect(url)          -> opaque handle (or nullptr on error)
-//   * zynta_db_query(handle, sql)    -> array of dicts (rows) or empty on error
-//   * zynta_db_exec(handle, sql)     -> affected row count (-1 on error)
+//   * zynta_db_query(handle, sql)    -> array of dicts (rows)
+//   * zynta_db_exec(handle, sql)     -> affected row count
+//
+// Error contract: every failing operation (bad URL, unreachable database,
+// malformed SQL) leaves a human-readable message on the handle. Callers
+// read it with zynta_db_error_impl() and are expected to surface it
+// instead of silently treating the failure as "no rows". A successful
+// operation leaves the error buffer empty.
 //
 // The implementations live in src/zynta_db.cpp. The SQLite backend is
 // always compiled in; PostgreSQL and MySQL are guarded by
@@ -48,8 +54,11 @@ public:
 
 // Factory: pick the right backend from the URL scheme. The factory is
 // in src/zynta_db.cpp; we expose it here so callers don't need to
-// branch on scheme themselves.
-std::unique_ptr<DbConnection> db_connect(const std::string& url);
+// branch on scheme themselves. When the connection cannot be opened,
+// nullptr is returned and (when `error` is not null) the reason is
+// written to it.
+std::unique_ptr<DbConnection> db_connect(const std::string& url,
+                                         std::string* error = nullptr);
 
 } // namespace zynta
 
@@ -60,5 +69,11 @@ void*   zynta_db_connect_impl(const char* url);
 void*   zynta_db_query_impl(void* handle, const char* sql);
 int64_t zynta_db_exec_impl(void* handle, const char* sql);
 void    zynta_db_close_impl(void* handle);
-char*   zynta_db_error_impl(void* handle);
+// Copies the pending error message of `handle` into `buf` (always
+// NUL-terminated when cap > 0) and returns the full length of the
+// message, excluding the NUL. Returns 0 when there is no pending error.
+// When the message does not fit, the buffer holds the truncated message
+// and the return value still reports the full length, so the caller can
+// tell that it was cut short. Nothing is written when cap <= 0.
+int64_t zynta_db_error_impl(void* handle, char* buf, int64_t cap);
 }
