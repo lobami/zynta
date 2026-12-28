@@ -21,9 +21,6 @@ jobs:
       # The database drivers are optional, but when the headers are on the
       # system the backends are compiled in - so CI also proves that the
       # PostgreSQL and MySQL backends still build against current headers.
-      - name: Build
-        run: make build
-
       # `zynta dev` shells out to `novis zynta-serve`, so the end-to-end
       # test of the project file (the server has to bind the address from
       # zynta.toml) needs a real novis binary. Without this checkout that
@@ -34,6 +31,15 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/lobami/novis ../novis
           make -C ../novis
+
+      # The novis build compiles the zynta sources into ../zynta/src, and it
+      # does that without the database driver flags. The objects are rebuilt
+      # here (make clean first) so the suite links against the ones that
+      # carry the MySQL/PostgreSQL backends.
+      - name: Build
+        run: |
+          make clean
+          make build
 
       - name: Test
         run: bash tests/run_tests.sh
