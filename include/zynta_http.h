@@ -48,6 +48,8 @@ typedef int socklen_t;
 #define ZYNTA_SOCK_ERR WSAGetLastError()
 #define ZYNTA_SOCK_EINTR WSAEINTR
 #define ZYNTA_SOCK_EAGAIN WSAEWOULDBLOCK
+#define ZYNTA_SOCK_ETIMEDOUT WSAETIMEDOUT
+#define ZYNTA_SHUT_WR SD_SEND
 #define ZYNTA_SEND_FLAGS 0
 #else
 #include <arpa/inet.h>
@@ -60,6 +62,8 @@ typedef int socklen_t;
 #define ZYNTA_SOCK_ERR errno
 #define ZYNTA_SOCK_EINTR EINTR
 #define ZYNTA_SOCK_EAGAIN EAGAIN
+#define ZYNTA_SOCK_ETIMEDOUT ETIMEDOUT
+#define ZYNTA_SHUT_WR SHUT_WR
 // Never let a write to a peer that already went away raise SIGPIPE and
 // kill the whole server process.
 #ifdef MSG_NOSIGNAL
@@ -70,6 +74,17 @@ typedef int socklen_t;
 #endif
 
 namespace zynta {
+
+// A socket operation timed out.
+//
+// On POSIX a SO_RCVTIMEO/SO_SNDTIMEO expiry surfaces as EAGAIN; on
+// Windows it is WSAETIMEDOUT, *not* WSAEWOULDBLOCK. Both have to be
+// recognised as a timeout, otherwise the Windows build closes the
+// connection without ever answering the client.
+inline bool sock_timed_out() {
+    return ZYNTA_SOCK_ERR == ZYNTA_SOCK_EAGAIN ||
+           ZYNTA_SOCK_ERR == ZYNTA_SOCK_ETIMEDOUT;
+}
 
 // ---- HTTP value types -----------------------------------------------------
 
@@ -114,6 +129,20 @@ constexpr std::size_t kMaxBodyBytes = 10 * 1024 * 1024;
 
 // How long a single request may stall before the connection is dropped.
 constexpr int kRecvTimeoutMs = 15000;
+
+// How long a write may block. A client that never reads its response
+// would otherwise pin a worker thread and a descriptor for good.
+constexpr int kSendTimeoutMs = 15000;
+
+// The total time a single request may take. SO_RCVTIMEO is only an idle
+// timeout: a client that keeps trickling one byte every few seconds
+// would hold a worker forever without an overall deadline.
+constexpr int kRequestDeadlineMs = 30000;
+
+// How much unread client data is drained before the socket is closed.
+// Closing a socket with unread data pending makes the kernel send an
+// RST, which can throw away the response we just wrote.
+constexpr std::size_t kMaxDrainBytes = 16 * 1024 * 1024;
 
 // The reason phrase that goes with a status code (RFC 9110 §15.1). Only
 // the codes this server can actually emit are listed.
@@ -326,6 +355,16 @@ public:
 
     Router& router() { return router_; }
 
+    // The timeouts that bound one connection: how long a single read or
+    // a single write may block, and how long the whole request may take.
+    // They are settable so a test (or an application with different
+    // needs) can use shorter values than the defaults.
+    void set_timeouts(int recv_ms, int send_ms, int deadline_ms) {
+        recv_timeout_ms_ = recv_ms;
+        send_timeout_ms_ = send_ms;
+        deadline_ms_ = deadline_ms;
+    }
+
     // Bind to host:port and serve until stop() is called. Blocks the
     // current thread. Throws std::runtime_error on bind/listen failure.
     void run(const std::string& host, int port) {
@@ -391,6 +430,10 @@ public:
             if (cfd < 0) {
                 if (stop_.load(std::memory_order_acquire)) break;
                 if (ZYNTA_SOCK_ERR == ZYNTA_SOCK_EINTR) continue;
+                // A persistent accept error (EMFILE, ENFILE, ...) would
+                // otherwise spin this thread at 100% CPU. Back off a
+                // little and try again.
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 continue;
             }
             pool_.submit([this, cfd]{ handle_client(cfd); });
@@ -432,6 +475,10 @@ private:
         } catch (...) {
             fail(cfd, 500, "internal server error");
         }
+        // Tell the peer that the response is complete before the socket
+        // goes away, so it sees the end of the message even if the close
+        // turns into a reset.
+        ::shutdown(cfd, ZYNTA_SHUT_WR);
         // Bytes the peer sent past the end of this message (this server
         // does not pipeline) would still be queued. Closing with unread
         // data pending makes the kernel send an RST, which would discard
@@ -446,6 +493,10 @@ private:
         std::string raw;
         char buf[8192];
         std::size_t head_end = std::string::npos;
+        // The deadline of this request. SO_RCVTIMEO only limits a single
+        // idle read; this bounds the whole request.
+        const std::chrono::steady_clock::time_point started =
+            std::chrono::steady_clock::now();
         // Read the head, bounded so a client cannot make us buffer
         // without limit.
         while (true) {
@@ -455,10 +506,14 @@ private:
                 fail(cfd, 431, "request head too large");
                 return;
             }
+            if (request_deadline_exceeded(started)) {
+                fail(cfd, 408, "request head timeout");
+                return;
+            }
             ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
             if (n < 0) {
                 if (ZYNTA_SOCK_ERR == ZYNTA_SOCK_EINTR) continue;
-                if (ZYNTA_SOCK_ERR == ZYNTA_SOCK_EAGAIN) {
+                if (sock_timed_out()) {
                     fail(cfd, 408, "request head timeout");
                     return;
                 }
@@ -512,11 +567,13 @@ private:
             fail(cfd, 400, "malformed request line");
             return;
         }
-        // The request target may only carry visible ASCII characters
-        // (RFC 9112 §3.2).
+        // The request target may not carry control characters
+        // (RFC 9112 §3.2). Bytes above 0x7F are allowed: a client that
+        // sends a raw UTF-8 path is talking to us in its own encoding,
+        // and the handler gets the bytes as they arrived.
         for (char c : req.path) {
             const unsigned char u = static_cast<unsigned char>(c);
-            if (u <= 0x20 || u >= 0x7F) {
+            if (u < 0x21 || u == 0x7F) {
                 fail(cfd, 400, "malformed request target");
                 return;
             }
@@ -558,6 +615,16 @@ private:
                 fail(cfd, 400, "malformed header field name");
                 return;
             }
+            // A field value may not carry control characters (RFC 9110
+            // §5.5). A raw CR or LF inside a value would let a peer
+            // inject a field of its own into the response.
+            for (char c : v) {
+                const unsigned char u = static_cast<unsigned char>(c);
+                if ((u < 0x20 && u != 0x09) || u == 0x7F) {
+                    fail(cfd, 400, "malformed header field value");
+                    return;
+                }
+            }
             // The header map is case-insensitive, so a field sent twice
             // under different spellings collapses into one entry. The
             // counters below therefore have to be tracked while parsing,
@@ -577,10 +644,26 @@ private:
                 content_length_value = v;
             } else if (lk == "host") {
                 host_fields++;
+                // The Host field carries a host and an optional port; a
+                // space inside it means the request line was split
+                // wrongly (RFC 9112 §3.2).
+                if (v.find(' ') != std::string::npos) {
+                    fail(cfd, 400, "malformed Host header");
+                    return;
+                }
             } else if (lk == "transfer-encoding") {
                 has_transfer_encoding = true;
             }
-            req.headers[k] = v;
+            // Repeated fields are combined per RFC 9110 §5.3: the first
+            // spelling names the field, the values are joined with ", ".
+            // The framing-relevant fields (Content-Length, Host,
+            // Transfer-Encoding) never reach this point twice.
+            auto existing = req.headers.find(k);
+            if (existing == req.headers.end()) {
+                req.headers[k] = v;
+            } else {
+                existing->second += ", " + v;
+            }
         }
 
         // Split path and query
@@ -631,10 +714,14 @@ private:
                 send_all(cfd, kContinue, sizeof(kContinue) - 1);
             }
             while (body.size() < want) {
+                if (request_deadline_exceeded(started)) {
+                    fail(cfd, 408, "request body timeout");
+                    return;
+                }
                 ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
                 if (n < 0) {
                     if (ZYNTA_SOCK_ERR == ZYNTA_SOCK_EINTR) continue;
-                    if (ZYNTA_SOCK_ERR == ZYNTA_SOCK_EAGAIN) {
+                    if (sock_timed_out()) {
                         fail(cfd, 408, "request body timeout");
                         return;
                     }
@@ -684,15 +771,18 @@ private:
         out << "HTTP/1.1 " << res.status << " "
             << (res.reason.empty() ? http_reason_phrase(res.status) : res.reason)
             << "\r\n";
-        if (res.headers.find("Content-Length") == res.headers.end()) {
-            out << "Content-Length: " << res.body.size() << "\r\n";
-        }
-        if (res.headers.find("Connection") == res.headers.end()) {
-            out << "Connection: close\r\n";
-        }
         for (const auto& [k, v] : res.headers) {
+            // The server states the real length of the body and always
+            // closes the connection. A handler-supplied Content-Length
+            // would contradict the body (and, because the header map is
+            // case-insensitive, could even suppress the field), so it is
+            // dropped here instead of being echoed back.
+            const std::string lk = ascii_lower(k);
+            if (lk == "content-length" || lk == "connection") continue;
             out << k << ": " << v << "\r\n";
         }
+        out << "Content-Length: " << res.body.size() << "\r\n";
+        out << "Connection: close\r\n";
         out << "\r\n" << res.body;
         std::string raw_out = out.str();
         send_all(cfd, raw_out.data(), raw_out.size());
@@ -720,17 +810,26 @@ private:
     }
 
     // Give the connection a receive deadline so a client that stalls
-    // mid-request cannot pin a worker thread forever.
+    // mid-request cannot pin a worker thread forever, and a send
+    // deadline so a client that never reads its response cannot pin a
+    // worker thread either.
     void configure_socket(int cfd) {
 #ifdef _WIN32
-        DWORD tv = kRecvTimeoutMs;
+        DWORD tv = static_cast<DWORD>(recv_timeout_ms_);
         ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO,
                      reinterpret_cast<const char*>(&tv), sizeof(tv));
+        DWORD stv = static_cast<DWORD>(send_timeout_ms_);
+        ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO,
+                     reinterpret_cast<const char*>(&stv), sizeof(stv));
 #else
         struct timeval tv;
-        tv.tv_sec = kRecvTimeoutMs / 1000;
-        tv.tv_usec = (kRecvTimeoutMs % 1000) * 1000;
+        tv.tv_sec = recv_timeout_ms_ / 1000;
+        tv.tv_usec = (recv_timeout_ms_ % 1000) * 1000;
         ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        struct timeval stv;
+        stv.tv_sec = send_timeout_ms_ / 1000;
+        stv.tv_usec = (send_timeout_ms_ % 1000) * 1000;
+        ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
 #ifndef MSG_NOSIGNAL
         // macOS/BSD have no MSG_NOSIGNAL; the equivalent is a socket
         // option that suppresses SIGPIPE for this connection.
@@ -750,7 +849,8 @@ private:
     // which is portable in a way that MSG_DONTWAIT alone is not.
     static void drain_socket(int cfd) {
         char scratch[4096];
-        for (int i = 0; i < 64; ++i) {
+        std::size_t drained = 0;
+        while (drained < kMaxDrainBytes) {
 #ifdef _WIN32
             fd_set rdf;
             FD_ZERO(&rdf);
@@ -767,23 +867,40 @@ private:
 #endif
             const ssize_t n = ::recv(cfd, scratch, sizeof(scratch), 0);
             if (n <= 0) break;
+            drained += static_cast<std::size_t>(n);
         }
     }
 
     // Write the whole buffer, retrying on partial writes and EINTR.
-    static void send_all(int cfd, const char* data, std::size_t len) {
+    // Returns false when the response could not be delivered (the peer
+    // stopped reading or the connection broke); the caller then simply
+    // closes the connection instead of pinning the worker.
+    static bool send_all(int cfd, const char* data, std::size_t len) {
         std::size_t sent = 0;
         while (sent < len) {
             ssize_t n = ::send(cfd, data + sent, len - sent, ZYNTA_SEND_FLAGS);
             if (n < 0) {
                 if (ZYNTA_SOCK_ERR == ZYNTA_SOCK_EINTR) continue;
-                return;
+                return false;
             }
-            if (n == 0) return;
+            if (n == 0) return false;
             sent += static_cast<std::size_t>(n);
         }
+        return true;
     }
 
+    // Has this request been running longer than the deadline allows?
+    bool request_deadline_exceeded(
+            std::chrono::steady_clock::time_point started) const {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - started)
+                                 .count();
+        return elapsed > deadline_ms_;
+    }
+
+    int recv_timeout_ms_ = kRecvTimeoutMs;
+    int send_timeout_ms_ = kSendTimeoutMs;
+    int deadline_ms_ = kRequestDeadlineMs;
     std::atomic<int> bound_port_{0};
     std::atomic<bool> stop_{false};
     Router router_;

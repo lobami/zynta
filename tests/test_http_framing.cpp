@@ -24,6 +24,7 @@
 #ifdef __linux__
 #include <dirent.h>
 #endif
+#include <poll.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -35,6 +36,7 @@
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <vector>
 #include <string>
 #include <thread>
 
@@ -72,12 +74,25 @@ public:
         }
     }
 
-    // Read until the peer closes the connection. The server always closes
-    // after a single response, so this terminates.
-    std::string read_all() {
+    // Read until the peer closes the connection, or until the timeout
+    // expires. The server always closes after a single response, so this
+    // normally terminates at once; the timeout keeps a wedged server from
+    // hanging the test suite.
+    std::string read_all(int timeout_ms = 5000) {
         std::string out;
         char buf[4096];
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
         for (;;) {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  deadline - std::chrono::steady_clock::now())
+                                  .count();
+            if (left <= 0) break;
+            struct pollfd pfd{};
+            pfd.fd = fd_;
+            pfd.events = POLLIN;
+            const int ready = ::poll(&pfd, 1, static_cast<int>(left));
+            if (ready <= 0) break;
             ssize_t n = ::recv(fd_, buf, sizeof(buf), 0);
             if (n <= 0) break;
             out.append(buf, static_cast<std::size_t>(n));
@@ -134,6 +149,33 @@ public:
         server_->router().add("GET", "/boom", [](const zynta::Request&) -> zynta::Response {
             throw std::runtime_error("handler blew up");
         });
+        // A handler that lies about the length of its body: the server
+        // must state the real length anyway.
+        server_->router().add("GET", "/badlen", [](const zynta::Request&) {
+            zynta::Response r;
+            r.status = 200;
+            r.reason = "OK";
+            r.headers["content-length"] = "9999";
+            r.body = "hello";
+            return r;
+        });
+        // Echoes back the value of a repeated request field.
+        server_->router().add("GET", "/tag", [](const zynta::Request& req) {
+            auto it = req.headers.find("x-tag");
+            const std::string value =
+                it == req.headers.end() ? std::string() : it->second;
+            return zynta::Response::json(200, "OK", zynta::Value::make_string(value));
+        });
+        // A big body: used to fill the socket buffers of a client that
+        // never reads its answer.
+        server_->router().add("GET", "/big", [](const zynta::Request&) {
+            zynta::Response r;
+            r.status = 200;
+            r.reason = "OK";
+            r.headers["Content-Type"] = "application/octet-stream";
+            r.body.assign(4 * 1024 * 1024, 'x');
+            return r;
+        });
 
         // The server keeps running until stop() is called, so the
         // thread must hold its own reference to it.
@@ -158,6 +200,10 @@ public:
     }
 
     int port() const { return server_->bound_port(); }
+
+    void set_timeouts(int recv_ms, int send_ms, int deadline_ms) {
+        server_->set_timeouts(recv_ms, send_ms, deadline_ms);
+    }
 
 private:
     std::shared_ptr<zynta::Server> server_;
@@ -445,6 +491,125 @@ void test_http_1_0_without_host_is_accepted() {
     assert(body_of(res) == "\"ok\"");
 }
 
+// Count how often a (case-insensitive) substring appears in a string.
+int count_occurrences(const std::string& haystack, const std::string& needle) {
+    if (needle.empty()) return 0;
+    std::string h = haystack;
+    std::string n = needle;
+    for (char& c : h) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    for (char& c : n) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    int count = 0;
+    std::size_t pos = 0;
+    while ((pos = h.find(n, pos)) != std::string::npos) {
+        ++count;
+        pos += n.size();
+    }
+    return count;
+}
+
+// The server states the real length of the body. A handler-supplied
+// Content-Length must not be able to contradict it (the header map is
+// case-insensitive, so even a lowercase key used to suppress it).
+void test_response_content_length_is_always_correct() {
+    TestServer srv;
+    RawClient c(srv.port());
+    const std::string res = c.request("GET /badlen HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert(status_of(res) == 200);
+    assert(body_of(res) == "hello");
+    assert(count_occurrences(res, "content-length") == 1);
+    assert(res.find("Content-Length: 5\r\n") != std::string::npos);
+    assert(res.find("9999") == std::string::npos);
+}
+
+// Repeated fields are combined instead of silently losing one of them.
+void test_repeated_field_values_are_combined() {
+    TestServer srv;
+    RawClient c(srv.port());
+    std::string req = "GET /tag HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "X-Tag: one\r\n";
+    req += "x-tag: two\r\n\r\n";
+
+    const std::string res = c.request(req);
+    assert(status_of(res) == 200);
+    assert(body_of(res) == "\"one, two\"");
+}
+
+// A control character inside a field value must be rejected: it would
+// let a peer inject a field of its own into the response.
+void test_control_character_in_field_value_is_rejected() {
+    TestServer srv;
+    RawClient c(srv.port());
+    std::string req = "GET /health HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "X-Bad: a\rb\r\n\r\n";
+
+    const std::string res = c.request(req);
+    assert(status_of(res) == 400);
+}
+
+// The Host field carries a host and an optional port, no spaces.
+void test_host_with_a_space_is_rejected() {
+    TestServer srv;
+    RawClient c(srv.port());
+    std::string req = "GET /health HTTP/1.1\r\n";
+    req += "Host: a b\r\n\r\n";
+
+    const std::string res = c.request(req);
+    assert(status_of(res) == 400);
+}
+
+// A path that arrives as raw UTF-8 is not a framing error: the request
+// line is well formed, the handler simply gets the bytes as they came.
+void test_raw_utf8_target_is_accepted() {
+    TestServer srv;
+    RawClient c(srv.port());
+    std::string req = "GET /caf\xc3\xa9 HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n\r\n";
+
+    const std::string res = c.request(req);
+    // 404 (no such route) is fine: what matters is that it is not a
+    // framing error.
+    assert(status_of(res) == 404);
+}
+
+// A client that stops in the middle of the request head gets a 408 and
+// not a dropped connection.
+void test_request_head_timeout_returns_408() {
+    TestServer srv;
+    srv.set_timeouts(300, 300, 2000);
+    RawClient c(srv.port());
+    // No end of head: the server waits for the rest of it.
+    c.send_raw("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+
+    const std::string res = c.read_all();
+    assert(status_of(res) == 408);
+}
+
+// A client that asks for a big body and never reads the answer must not
+// pin a worker thread for good: the send deadline releases it, so the
+// server keeps serving everybody else.
+void test_non_reading_client_does_not_wedge_the_server() {
+    TestServer srv;
+    srv.set_timeouts(500, 500, 5000);
+
+    // One non-reading client per worker thread: without a send deadline
+    // every worker would be stuck in send() and the server would be
+    // wedged for good.
+    const int workers = std::max(2, static_cast<int>(std::thread::hardware_concurrency()));
+    std::vector<std::unique_ptr<RawClient>> stuck;
+    for (int i = 0; i < workers; ++i) {
+        stuck.push_back(std::unique_ptr<RawClient>(new RawClient(srv.port())));
+        stuck.back()->send_raw("GET /big HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    }
+    // Give the server time to hit its send deadline and let the workers go.
+    std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+
+    RawClient c(srv.port());
+    const std::string res = c.request("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert(status_of(res) == 200);
+}
+
 void test_ordinary_request_still_works() {
     TestServer srv;
     RawClient c(srv.port());
@@ -480,6 +645,13 @@ int main() {
     test_request_line_with_too_few_tokens_is_rejected();
     test_unsupported_http_version_is_rejected();
     test_http_1_0_without_host_is_accepted();
+    test_response_content_length_is_always_correct();
+    test_repeated_field_values_are_combined();
+    test_control_character_in_field_value_is_rejected();
+    test_host_with_a_space_is_rejected();
+    test_raw_utf8_target_is_accepted();
+    test_request_head_timeout_returns_408();
+    test_non_reading_client_does_not_wedge_the_server();
     std::printf("http framing tests ok\n");
     return 0;
 }
