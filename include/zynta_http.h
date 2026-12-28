@@ -868,7 +868,11 @@ private:
         const DWORD tv = static_cast<DWORD>(recv_timeout_ms_.load());
         ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO,
                      reinterpret_cast<const char*>(&tv), sizeof(tv));
-        const DWORD stv = static_cast<DWORD>(send_timeout_ms_.load());
+        // The send timeout may not be longer than the write budget: the
+        // budget is only checked between two blocking sends, so a longer
+        // send timeout would hold the worker past the budget.
+        const DWORD stv = static_cast<DWORD>(
+            std::min(send_timeout_ms_.load(), write_deadline_ms_.load()));
         ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO,
                      reinterpret_cast<const char*>(&stv), sizeof(stv));
 #else
