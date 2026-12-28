@@ -16,8 +16,11 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libsqlite3-dev
+          sudo apt-get install -y libsqlite3-dev libmysqlclient-dev libpq-dev
 
+      # The database drivers are optional, but when the headers are on the
+      # system the backends are compiled in - so CI also proves that the
+      # PostgreSQL and MySQL backends still build against current headers.
       - name: Build
         run: make build
 

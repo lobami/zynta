@@ -214,7 +214,10 @@ public:
 
         conn_ = mysql_init(nullptr);
         if (!conn_) { err_ = "mysql_init failed"; return; }
-        my_bool reconnect = 1;
+        // my_bool was removed in MySQL 8.0 (it was a char typedef), so
+        // the option is set with a plain bool. MySQL 5.x reads the same
+        // single byte, so this works with both generations.
+        bool reconnect = true;
         mysql_options(conn_, MYSQL_OPT_RECONNECT, &reconnect);
         if (!mysql_real_connect(conn_, host.c_str(), user.c_str(), pass.c_str(),
                                  dbname.empty() ? nullptr : dbname.c_str(),
