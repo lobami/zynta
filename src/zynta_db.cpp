@@ -157,7 +157,14 @@ public:
         if (!ok()) return -1;
         err_.clear();
         PGresult* res = PQexec(conn_, sql.c_str());
-        if (!res) return -1;
+        if (!res) {
+            // PQexec only returns null when it could not even build a
+            // result (connection lost, out of memory). Without this the
+            // failure would be invisible to the caller.
+            err_ = PQerrorMessage(conn_);
+            if (err_.empty()) err_ = "the PostgreSQL command could not be executed";
+            return -1;
+        }
         auto status = PQresultStatus(res);
         int64_t affected = 0;
         if (status == PGRES_COMMAND_OK) {
@@ -390,7 +397,13 @@ extern "C" void zynta_db_close_impl(void* handle) {
 }
 
 extern "C" int64_t zynta_db_error_impl(void* handle, char* buf, int64_t cap) {
-    if (!handle || !buf || cap <= 0) return 0;
+    if (!buf || cap <= 0) return 0;
+    if (!handle) {
+        // No handle: there is no pending error, but the buffer still has
+        // to be a valid empty string.
+        buf[0] = '\0';
+        return 0;
+    }
     auto* box = static_cast<ConnBox*>(handle);
     const std::string& s = box->last_error;
     if (s.empty()) {
