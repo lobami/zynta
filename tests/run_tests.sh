@@ -130,6 +130,14 @@ fi
 "$CXX_BIN" -std=c++17 -O2 -Iinclude tests/test_http_framing.cpp src/zynta_json.o -o /tmp/zynta_test_http_framing
 /tmp/zynta_test_http_framing
 
+# 4e. Database binding tests. They cover the error contract of the DB
+# layer: a failing statement must leave a readable error message instead
+# of being reported as "no rows".
+"$CXX_BIN" -std=c++17 -O2 -Iinclude $(pkg-config --cflags sqlite3 2>/dev/null) \
+    tests/test_db_errors.cpp src/zynta_db.o $(pkg-config --libs sqlite3 2>/dev/null || echo -lsqlite3) \
+    -o /tmp/zynta_test_db_errors
+/tmp/zynta_test_db_errors
+
 # 5. No-vis stdlib smoke: dict literal works as the zynta body type
 NOVIS="${NOVIS_DIR:-../novis}/novis"
 if [[ -x "$NOVIS" ]]; then
