@@ -144,6 +144,12 @@ fi
 "$CXX_BIN" -std=c++17 -O2 -Iinclude tests/test_config.cpp -o /tmp/zynta_test_config
 /tmp/zynta_test_config
 
+# 4g. HTTP host-resolution regression tests. The server used to hand the
+#     host to inet_pton(), which only understands numeric addresses: a
+#     host name like "localhost" silently bound every interface.
+"$CXX_BIN" -std=c++17 -O2 -Iinclude tests/test_http_host.cpp src/zynta_json.o -o /tmp/zynta_test_http_host
+/tmp/zynta_test_http_host
+
 # 5. No-vis stdlib smoke: dict literal works as the zynta body type
 NOVIS="${NOVIS_DIR:-../novis}/novis"
 if [[ -x "$NOVIS" ]]; then

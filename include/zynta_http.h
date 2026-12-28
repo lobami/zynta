@@ -53,6 +53,7 @@ typedef int socklen_t;
 #define ZYNTA_SEND_FLAGS 0
 #else
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -393,20 +394,44 @@ public:
     // Bind to host:port and serve until stop() is called. Blocks the
     // current thread. Throws std::runtime_error on bind/listen failure.
     void run(const std::string& host, int port) {
-        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) throw std::runtime_error("socket() failed");
-
-        int yes = 1;
-        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-
+        // The address is resolved before the socket is created: a host
+        // that cannot be resolved must not leave a half-open socket
+        // behind.
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_port = htons(port);
         if (host.empty() || host == "0.0.0.0") {
             addr.sin_addr.s_addr = htonl(INADDR_ANY);
         } else {
-            ::inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
+            // Resolve the host instead of assuming it is a numeric IPv4
+            // address. inet_pton() returns 0 for anything that is not a
+            // literal address and leaves sin_addr at 0.0.0.0, so a host
+            // name such as "localhost" would silently turn into a server
+            // that listens on every interface while printing a loopback
+            // URL. A host that cannot be resolved is an error, not a
+            // reason to open the server up to the network.
+            addrinfo hints{};
+            hints.ai_family = AF_INET;
+            hints.ai_socktype = SOCK_STREAM;
+            addrinfo* resolved = nullptr;
+            const std::string service = std::to_string(port);
+            int rc = ::getaddrinfo(host.c_str(), service.c_str(), &hints, &resolved);
+            if (rc != 0 || resolved == nullptr) {
+                if (resolved) ::freeaddrinfo(resolved);
+                throw std::runtime_error("cannot resolve host '" + host + "': " +
+                                         ::gai_strerror(rc));
+            }
+            addr.sin_addr =
+                reinterpret_cast<sockaddr_in*>(resolved->ai_addr)->sin_addr;
+            ::freeaddrinfo(resolved);
         }
+
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) throw std::runtime_error("socket() failed");
+
+        int yes = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+
         if (::bind(fd, (sockaddr*)&addr, sizeof(addr)) < 0) {
             ZYNTA_CLOSESOCK(fd);
             throw std::runtime_error("bind() failed on " + host + ":" +
@@ -424,6 +449,17 @@ public:
             bound_port_.store(ntohs(bound.sin_port), std::memory_order_release);
         } else {
             bound_port_.store(port, std::memory_order_release);
+        }
+        // Remember the numeric address the server is bound to. When the
+        // caller asked for a host name ("localhost") this is the address
+        // that was really used, so a caller (or a test) can see that the
+        // server did not fall back to 0.0.0.0.
+        {
+            char text[INET_ADDRSTRLEN] = {0};
+            if (::inet_ntop(AF_INET, &bound.sin_addr, text, sizeof(text))) {
+                std::lock_guard<std::mutex> lock(bound_mutex_);
+                bound_address_ = text;
+            }
         }
         std::printf("zynta: serving on http://%s:%d\n",
                     host.empty() ? "0.0.0.0" : host.c_str(),
@@ -475,6 +511,12 @@ public:
     // The port the server is actually listening on. Useful when run() was
     // called with port 0, which asks the OS for a free ephemeral port.
     int bound_port() const { return bound_port_.load(std::memory_order_acquire); }
+
+    // The numeric address the server is bound to (e.g. "127.0.0.1").
+    std::string bound_address() const {
+        std::lock_guard<std::mutex> lock(bound_mutex_);
+        return bound_address_;
+    }
 
 private:
     // Read until "\r\n\r\n" then the Content-Length body. Single-shot
@@ -984,6 +1026,8 @@ private:
     std::atomic<int> deadline_ms_{kRequestDeadlineMs};
     std::atomic<int> write_deadline_ms_{kWriteDeadlineMs};
     std::atomic<int> bound_port_{0};
+    mutable std::mutex bound_mutex_;
+    std::string bound_address_;
     std::atomic<bool> stop_{false};
     Router router_;
     WorkerPool pool_;
