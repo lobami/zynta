@@ -105,9 +105,9 @@ public:
     void shutdown_write() { ::shutdown(fd_, SHUT_WR); }
 
     // Send the request and return the full response.
-    std::string request(const std::string& bytes) {
+    std::string request(const std::string& bytes, int timeout_ms = 5000) {
         send_raw(bytes);
-        return read_all();
+        return read_all(timeout_ms);
     }
 
 private:
@@ -132,8 +132,9 @@ std::string body_of(const std::string& response) {
 // Start the server on an ephemeral port and wait until it is listening.
 class TestServer {
 public:
-    TestServer() {
-        server_ = std::make_shared<zynta::Server>();
+    // A worker count of 0 lets the server size its pool after the machine.
+    explicit TestServer(std::size_t workers = 0) {
+        server_ = std::make_shared<zynta::Server>(workers);
         // A handler that echoes back whatever JSON body it was given, so
         // the tests can tell "the body was parsed" from "the body was
         // dropped".
@@ -176,6 +177,12 @@ public:
             r.body.assign(16 * 1024 * 1024, 'x');
             return r;
         });
+        // A handler that is slower than the request deadline: its
+        // answer must still reach the client.
+        server_->router().add("GET", "/slow", [](const zynta::Request&) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+            return zynta::Response::json(200, "OK", zynta::Value::make_string("slow"));
+        });
         // A response that must not carry a body.
         server_->router().add("GET", "/nocontent", [](const zynta::Request&) {
             zynta::Response r;
@@ -211,6 +218,8 @@ public:
     void set_timeouts(int recv_ms, int send_ms, int deadline_ms) {
         server_->set_timeouts(recv_ms, send_ms, deadline_ms);
     }
+
+    void set_write_deadline(int ms) { server_->set_write_deadline(ms); }
 
 private:
     std::shared_ptr<zynta::Server> server_;
@@ -597,15 +606,14 @@ void test_request_head_timeout_returns_408() {
 // pin a worker thread and a descriptor for good: the write deadline
 // releases both, so the server keeps serving everybody else.
 void test_non_reading_client_does_not_wedge_the_server() {
-    TestServer srv;
+    // A small pool: one stuck client per worker, so the server really is
+    // out of workers while the writes are pending.
+    TestServer srv(2);
     srv.set_timeouts(500, 500, 3000);
+    // The write has its own budget; it is what releases these writes.
+    srv.set_write_deadline(3000);
 
-    // One non-reading client per worker thread (capped, so the test does
-    // not need hundreds of megabytes): without a write deadline every
-    // worker would be stuck in send() and the server would be wedged for
-    // good.
-    const int workers = std::max(2, static_cast<int>(std::thread::hardware_concurrency()));
-    const int clients = std::min(workers, 4);
+    const int clients = 2;
     std::vector<std::unique_ptr<RawClient>> stuck;
     for (int i = 0; i < clients; ++i) {
         stuck.push_back(std::unique_ptr<RawClient>(new RawClient(srv.port())));
@@ -640,6 +648,18 @@ void test_no_content_response_has_no_body() {
     assert(status_of(res) == 204);
     assert(res.find("Content-Length") == std::string::npos);
     assert(body_of(res).empty());
+}
+
+// A handler that is slower than the request deadline must still get
+// its answer: the write has its own budget, which starts when the write
+// begins. Before that, the client got an empty reply.
+void test_slow_handler_still_gets_an_answer() {
+    TestServer srv(2);
+    srv.set_timeouts(500, 500, 1000);
+    RawClient c(srv.port());
+    const std::string res = c.request("GET /slow HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", 15000);
+    assert(status_of(res) == 200);
+    assert(body_of(res) == "\"slow\"");
 }
 
 void test_ordinary_request_still_works() {
@@ -685,6 +705,7 @@ int main() {
     test_request_head_timeout_returns_408();
     test_non_reading_client_does_not_wedge_the_server();
     test_no_content_response_has_no_body();
+    test_slow_handler_still_gets_an_answer();
     std::printf("http framing tests ok\n");
     return 0;
 }

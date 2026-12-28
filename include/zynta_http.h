@@ -134,10 +134,17 @@ constexpr int kRecvTimeoutMs = 15000;
 // would otherwise pin a worker thread and a descriptor for good.
 constexpr int kSendTimeoutMs = 15000;
 
-// The total time a single request may take. SO_RCVTIMEO is only an idle
-// timeout: a client that keeps trickling one byte every few seconds
-// would hold a worker forever without an overall deadline.
+// The total time the *request* may take (reading the head and the
+// body). SO_RCVTIMEO is only an idle timeout: a client that keeps
+// trickling one byte every few seconds would hold a worker forever
+// without an overall deadline.
 constexpr int kRequestDeadlineMs = 30000;
+
+// The total time the *response* may take to be written. This budget
+// starts when the write begins, not when the request arrived: a handler
+// that is slow must still get its answer, and a peer that cannot keep up
+// with the transfer is disconnected instead of pinning the worker.
+constexpr int kWriteDeadlineMs = 30000;
 
 // How much unread client data is drained before the socket is closed.
 // Closing a socket with unread data pending makes the kernel send an
@@ -355,7 +362,11 @@ private:
 
 class Server {
 public:
-    Server() : pool_(std::max<std::size_t>(2, std::thread::hardware_concurrency())) {}
+    // The worker pool is sized after the machine by default; a caller
+    // (or a test) may ask for a specific number of workers.
+    explicit Server(std::size_t workers = 0)
+        : pool_(workers ? workers
+                        : std::max<std::size_t>(2, std::thread::hardware_concurrency())) {}
 
     Router& router() { return router_; }
 
@@ -364,9 +375,17 @@ public:
     // They are settable so a test (or an application with different
     // needs) can use shorter values than the defaults.
     void set_timeouts(int recv_ms, int send_ms, int deadline_ms) {
-        recv_timeout_ms_.store(recv_ms);
-        send_timeout_ms_.store(send_ms);
-        deadline_ms_.store(deadline_ms);
+        // A timeout of 0 means "no timeout" to the socket layer, which
+        // would bring back the unbounded hang this setting exists to
+        // prevent. Non-positive values keep the default instead.
+        recv_timeout_ms_.store(recv_ms > 0 ? recv_ms : kRecvTimeoutMs);
+        send_timeout_ms_.store(send_ms > 0 ? send_ms : kSendTimeoutMs);
+        deadline_ms_.store(deadline_ms > 0 ? deadline_ms : kRequestDeadlineMs);
+    }
+
+    // The budget for writing a response. It starts when the write begins.
+    void set_write_deadline(int ms) {
+        write_deadline_ms_.store(ms > 0 ? ms : kWriteDeadlineMs);
     }
 
     // Bind to host:port and serve until stop() is called. Blocks the
@@ -721,8 +740,11 @@ private:
             if (expect != req.headers.end() &&
                 ascii_lower(trim_ows(expect->second)) == "100-continue") {
                 static const char kContinue[] = "HTTP/1.1 100 Continue\r\n\r\n";
-                send_all(cfd, kContinue, sizeof(kContinue) - 1, started,
-                         deadline_ms_.load());
+                // The interim response has its own small budget: it must
+                // go out even when the request budget is nearly spent.
+                send_all(cfd, kContinue, sizeof(kContinue) - 1,
+                         std::chrono::steady_clock::now(),
+                         send_timeout_ms_.load());
             }
             while (body.size() < want) {
                 if (request_deadline_exceeded(started)) {
@@ -803,10 +825,12 @@ private:
         out << "\r\n";
         if (body_allowed) out << res.body;
         std::string raw_out = out.str();
-        // The write is bounded by the request deadline: a client that
-        // reads slowly must not keep this worker for the whole transfer.
-        send_all(cfd, raw_out.data(), raw_out.size(), started,
-                 deadline_ms_.load());
+        // The write has its own budget, and it starts now: a handler
+        // that took a long time must still get its answer, while a peer
+        // that cannot keep up with the transfer is disconnected instead
+        // of pinning this worker.
+        send_all(cfd, raw_out.data(), raw_out.size(),
+                 std::chrono::steady_clock::now(), write_deadline_ms_.load());
     }
 
     // Send a short error response. Used for every request that does not
@@ -839,20 +863,24 @@ private:
     // worker thread either.
     void configure_socket(int cfd) {
 #ifdef _WIN32
-        DWORD tv = static_cast<DWORD>(recv_timeout_ms_.load());
+        const DWORD tv = static_cast<DWORD>(recv_timeout_ms_.load());
         ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO,
                      reinterpret_cast<const char*>(&tv), sizeof(tv));
-        DWORD stv = static_cast<DWORD>(send_timeout_ms_.load());
+        const DWORD stv = static_cast<DWORD>(send_timeout_ms_.load());
         ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO,
                      reinterpret_cast<const char*>(&stv), sizeof(stv));
 #else
+        // Read each timeout once: a concurrent set_timeouts() must not
+        // mix the seconds of one value with the microseconds of another.
+        const int recv_ms = recv_timeout_ms_.load();
+        const int send_ms = send_timeout_ms_.load();
         struct timeval tv;
-        tv.tv_sec = recv_timeout_ms_.load() / 1000;
-        tv.tv_usec = (recv_timeout_ms_.load() % 1000) * 1000;
+        tv.tv_sec = recv_ms / 1000;
+        tv.tv_usec = (recv_ms % 1000) * 1000;
         ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         struct timeval stv;
-        stv.tv_sec = send_timeout_ms_.load() / 1000;
-        stv.tv_usec = (send_timeout_ms_.load() % 1000) * 1000;
+        stv.tv_sec = send_ms / 1000;
+        stv.tv_usec = (send_ms % 1000) * 1000;
         ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
 #ifndef MSG_NOSIGNAL
         // macOS/BSD have no MSG_NOSIGNAL; the equivalent is a socket
@@ -944,6 +972,7 @@ private:
     std::atomic<int> recv_timeout_ms_{kRecvTimeoutMs};
     std::atomic<int> send_timeout_ms_{kSendTimeoutMs};
     std::atomic<int> deadline_ms_{kRequestDeadlineMs};
+    std::atomic<int> write_deadline_ms_{kWriteDeadlineMs};
     std::atomic<int> bound_port_{0};
     std::atomic<bool> stop_{false};
     Router router_;
