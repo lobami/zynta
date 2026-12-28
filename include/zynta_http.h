@@ -197,9 +197,15 @@ inline const char* http_reason_phrase(int status) {
         case 505: return "HTTP Version Not Supported";
         case 100: return "Continue";
         case 101: return "Switching Protocols";
+        case 102: return "Processing";
+        case 103: return "Early Hints";
         case 203: return "Non-Authoritative Information";
         case 205: return "Reset Content";
+        case 207: return "Multi-Status";
+        case 208: return "Already Reported";
+        case 226: return "IM Used";
         case 300: return "Multiple Choices";
+        case 305: return "Use Proxy";
         case 402: return "Payment Required";
         case 406: return "Not Acceptable";
         case 407: return "Proxy Authentication Required";
@@ -211,10 +217,15 @@ inline const char* http_reason_phrase(int status) {
         case 421: return "Misdirected Request";
         case 423: return "Locked";
         case 424: return "Failed Dependency";
+        case 425: return "Too Early";
         case 426: return "Upgrade Required";
         case 428: return "Precondition Required";
         case 451: return "Unavailable For Legal Reasons";
+        case 506: return "Variant Also Negotiates";
         case 507: return "Insufficient Storage";
+        case 508: return "Loop Detected";
+        case 510: return "Not Extended";
+        case 511: return "Network Authentication Required";
         default:  return "Unknown";
     }
 }
@@ -418,13 +429,24 @@ public:
                 if (i) allow += ", ";
                 allow += allowed[i];
             }
+            // The body is built with the JSON writer, like every other
+            // JSON body the server sends, so it cannot drift from the
+            // rest of the API (and it stays correct if the message ever
+            // has to carry text that needs escaping).
             res = Response{405, http_reason_phrase(405), {},
-                           "{\"error\": \"method not allowed\"}"};
+                           json_stringify(
+                               Value::make_dict({{"error", Value::make_string(
+                                   "method not allowed")}}),
+                               JsonStyle::Compact)};
             res.headers["Content-Type"] = "application/json";
             res.headers["Allow"] = allow;
             return false;
         }
-        res = Response{404, "Not Found", {}, "{\"error\": \"not found\"}"};
+        res = Response{404, http_reason_phrase(404), {},
+                       json_stringify(
+                           Value::make_dict({{"error", Value::make_string(
+                               "not found")}}),
+                           JsonStyle::Compact)};
         res.headers["Content-Type"] = "application/json";
         return false;
     }
@@ -925,13 +947,16 @@ private:
         Response res;
         router_.dispatch(req, res);
 
-        // A status code outside the range RFC 9110 §15 defines cannot be
-        // put on the wire: "HTTP/1.1 0 Unknown" or "HTTP/1.1 999 Unknown"
-        // is not a status line any client can parse, and the client would
-        // see a broken response instead of the error the handler meant to
-        // report. Such a code is a bug in the handler, so the server
-        // answers 500 and says what was wrong.
-        if (res.status < 100 || res.status > 599) {
+        // A status code that cannot be the final status of a response
+        // cannot be put on the wire: "HTTP/1.1 0 Unknown" or "HTTP/1.1
+        // 999 Unknown" is not a status line any client can parse, and the
+        // client would see a broken response instead of the error the
+        // handler meant to report. A 1xx code cannot either: RFC 9110
+        // §15 makes those interim, and a client waits for a final
+        // response, so a 1xx status line as the only answer leaves the
+        // client hanging. Such a code is a bug in the handler, so the
+        // server answers 500 and says what was wrong.
+        if (res.status < 200 || res.status > 599) {
             Response bad;
             bad.status = 500;
             bad.reason = http_reason_phrase(500);

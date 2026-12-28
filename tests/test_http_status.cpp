@@ -203,6 +203,17 @@ public:
             r.status = 500;
             return r;
         });
+        // A handler that answers with an interim (1xx) status code. RFC
+        // 9110 §15 makes those interim only: a client waits for a final
+        // response, so a 1xx status line as the whole answer leaves the
+        // client hanging.
+        server_->router().add("GET", "/interim", [](const zynta::Request&) {
+            zynta::Response r;
+            r.status = 100;
+            r.headers["Content-Type"] = "application/json";
+            r.body = "{\"ok\":true}";
+            return r;
+        });
 
         std::shared_ptr<zynta::Server> srv = server_;
         thread_ = std::thread([srv] { srv->run("127.0.0.1", 0); });
@@ -253,8 +264,9 @@ void test_allow_header_lists_every_allowed_method() {
     const std::string res = c.request(simple_request("POST", "/both"));
     assert(status_of(res) == 405);
     const std::string allow = header_of(res, "Allow");
-    assert(allow.find("GET") != std::string::npos);
-    assert(allow.find("DELETE") != std::string::npos);
+    // Exact match: a list with a stray or repeated entry ("GET,,DELETE",
+    // "GET, GET") is malformed, and a substring check would not notice.
+    assert(allow == "GET, DELETE");
 }
 
 void test_unknown_path_is_still_404() {
@@ -316,6 +328,17 @@ void test_reason_phrase_follows_a_status_changed_after_the_response_was_built() 
     assert(reason_of(res) == "Internal Server Error");
 }
 
+void test_interim_status_code_is_not_sent_as_the_final_response() {
+    TestServer srv;
+    RawClient c(srv.port());
+    const std::string res = c.request(simple_request("GET", "/interim"));
+    // A 1xx status code is interim, so it cannot be the whole answer:
+    // the client would wait for a final response that never comes.
+    assert(status_of(res) == 500);
+    assert(reason_of(res) == "Internal Server Error");
+    assert(body_of(res).find("100") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -328,6 +351,7 @@ int main() {
     test_registered_method_still_works();
     test_invalid_status_code_is_not_sent();
     test_reason_phrase_follows_a_status_changed_after_the_response_was_built();
+    test_interim_status_code_is_not_sent_as_the_final_response();
     std::printf("http status tests ok\n");
     return 0;
 }
