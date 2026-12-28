@@ -38,7 +38,7 @@ int main(int argc, char** argv) {
             {"hello",    zynta::Value::make_string("zynta")},
             {"framework",zynta::Value::make_string("novis")},
         });
-        return zynta::Response::json(200, "OK", body);
+        return zynta::Response::json(200, body);
     });
 
     // GET /users -> list of users (in-memory store)
@@ -53,7 +53,7 @@ int main(int argc, char** argv) {
                 {"name", zynta::Value::make_string("bob")},
             }),
         });
-        return zynta::Response::json(200, "OK", arr);
+        return zynta::Response::json(200, arr);
     });
 
     // POST /users -> echo the parsed JSON body back
@@ -62,9 +62,9 @@ int main(int argc, char** argv) {
             zynta::ValuePtr err = zynta::Value::make_dict({
                 {"error", zynta::Value::make_string("expected JSON object body")},
             });
-            return zynta::Response::json(400, "Bad Request", err);
+            return zynta::Response::json(400, err);
         }
-        return zynta::Response::json(201, "Created", req.json_body);
+        return zynta::Response::json(201, req.json_body);
     });
 
     try {

@@ -130,6 +130,12 @@ fi
 "$CXX_BIN" -std=c++17 -O2 -Iinclude tests/test_http_framing.cpp src/zynta_json.o -o /tmp/zynta_test_http_framing
 /tmp/zynta_test_http_framing
 
+# 4d2. HTTP status-semantics regression tests. A known path with the wrong
+#     method has to be answered with 405 and an Allow header, and the
+#     reason phrase has to match the status code.
+"$CXX_BIN" -std=c++17 -O2 -Iinclude tests/test_http_status.cpp src/zynta_json.o -o /tmp/zynta_test_http_status
+/tmp/zynta_test_http_status
+
 # 4e. Database binding tests. They cover the error contract of the DB
 # layer: a failing statement must leave a readable error message instead
 # of being reported as "no rows".
