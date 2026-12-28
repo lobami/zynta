@@ -149,6 +149,7 @@ inline const char* http_reason_phrase(int status) {
         case 502: return "Bad Gateway";
         case 503: return "Service Unavailable";
         case 504: return "Gateway Timeout";
+        case 505: return "HTTP Version Not Supported";
         default:  return "Unknown";
     }
 }
@@ -179,9 +180,16 @@ inline std::string trim_ows(const std::string& s) {
 inline bool is_token(const std::string& s) {
     if (s.empty()) return false;
     for (char c : s) {
-        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                        (c >= '0' && c <= '9') ||
-                        std::strchr("!#$%&'*+-.^_`|~", c) != nullptr;
+        // The set is spelled out instead of using std::strchr: strchr
+        // also matches the terminating NUL of the set, so a NUL byte in
+        // the field name or the method was accepted as a valid token.
+        const unsigned char u = static_cast<unsigned char>(c);
+        const bool ok = (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') ||
+                        (u >= '0' && u <= '9') || u == '!' || u == '#' ||
+                        u == '$' || u == '%' || u == '&' || u == '\'' ||
+                        u == '*' || u == '+' || u == '-' || u == '.' ||
+                        u == '^' || u == '_' || u == '`' || u == '|' ||
+                        u == '~';
         if (!ok) return false;
     }
     return true;
@@ -409,7 +417,30 @@ private:
     // transfer coding, which this server does not implement). Anything
     // that does not fit that grammar is answered with an error status
     // instead of being silently reinterpreted.
+    // Entry point for one connection. It owns the socket: whatever
+    // happens inside handle_client_request -- including an exception
+    // thrown by a user handler -- the client gets an answer and the file
+    // descriptor is closed exactly once.
     void handle_client(int cfd) {
+        try {
+            handle_client_request(cfd);
+        } catch (const std::exception& e) {
+            // A handler that throws must not take the connection (or the
+            // descriptor) down with it: the client would wait forever and
+            // the server would leak one descriptor per failing request.
+            fail(cfd, 500, "internal server error");
+        } catch (...) {
+            fail(cfd, 500, "internal server error");
+        }
+        // Bytes the peer sent past the end of this message (this server
+        // does not pipeline) would still be queued. Closing with unread
+        // data pending makes the kernel send an RST, which would discard
+        // the response we just wrote, so drain first.
+        drain_socket(cfd);
+        ZYNTA_CLOSESOCK(cfd);
+    }
+
+    void handle_client_request(int cfd) {
         configure_socket(cfd);
 
         std::string raw;
@@ -431,13 +462,11 @@ private:
                     fail(cfd, 408, "request head timeout");
                     return;
                 }
-                ZYNTA_CLOSESOCK(cfd);
                 return;
             }
             if (n == 0) {
                 // The peer closed the connection before sending a
                 // complete request head. There is nobody left to answer.
-                ZYNTA_CLOSESOCK(cfd);
                 return;
             }
             raw.append(buf, static_cast<std::size_t>(n));
@@ -450,26 +479,62 @@ private:
         std::string body = raw.substr(head_end + 4);
 
         // Parse request line: METHOD SP REQUEST-TARGET SP HTTP-VERSION
+        //
+        // The three parts are separated by exactly one SP and there must
+        // be no fourth token (RFC 9112 §3): a request line with extra
+        // tokens, or a version like "HTTP/1.1x", is malformed and is
+        // answered with 400 instead of being half-interpreted.
         Request req;
         std::istringstream hs(headers);
         std::string version;
-        if (!(hs >> req.method >> req.path >> version)) {
+        std::string request_line;
+        std::getline(hs, request_line);
+        if (!request_line.empty() && request_line.back() == '\r') {
+            request_line.pop_back();
+        }
+        const std::size_t sp1 = request_line.find(' ');
+        const std::size_t sp2 = sp1 == std::string::npos
+                                   ? std::string::npos
+                                   : request_line.find(' ', sp1 + 1);
+        if (sp1 == std::string::npos || sp2 == std::string::npos) {
             fail(cfd, 400, "malformed request line");
             return;
         }
+        // A fourth token means the request line is not what it claims.
+        if (request_line.find(' ', sp2 + 1) != std::string::npos) {
+            fail(cfd, 400, "malformed request line");
+            return;
+        }
+        req.method = request_line.substr(0, sp1);
+        req.path = request_line.substr(sp1 + 1, sp2 - sp1 - 1);
+        version = request_line.substr(sp2 + 1);
         if (!is_token(req.method) || req.path.empty()) {
             fail(cfd, 400, "malformed request line");
             return;
         }
+        // The request target may only carry visible ASCII characters
+        // (RFC 9112 §3.2).
+        for (char c : req.path) {
+            const unsigned char u = static_cast<unsigned char>(c);
+            if (u <= 0x20 || u >= 0x7F) {
+                fail(cfd, 400, "malformed request target");
+                return;
+            }
+        }
         if (version.compare(0, 5, "HTTP/") != 0) {
             fail(cfd, 400, "malformed HTTP version");
+            return;
+        }
+        // This server speaks HTTP/1.0 and HTTP/1.1 only; anything else
+        // is a version it cannot serve (RFC 9110 §15.6).
+        if (version != "HTTP/1.0" && version != "HTTP/1.1") {
+            fail(cfd, 505, "unsupported HTTP version");
             return;
         }
 
         // Header fields. Field names are matched case-insensitively
         // (RFC 9110 §5.1), so req.headers is a case-insensitive map.
         std::string line;
-        std::getline(hs, line);  // consume remainder of request line
         std::size_t content_length_fields = 0;
         std::string content_length_value;
         std::size_t host_fields = 0;
@@ -573,7 +638,6 @@ private:
                         fail(cfd, 408, "request body timeout");
                         return;
                     }
-                    ZYNTA_CLOSESOCK(cfd);
                     return;
                 }
                 if (n == 0) {
@@ -632,16 +696,11 @@ private:
         out << "\r\n" << res.body;
         std::string raw_out = out.str();
         send_all(cfd, raw_out.data(), raw_out.size());
-        // Bytes the peer sent past the end of this message (this server
-        // does not pipeline) would still be queued. Closing with unread
-        // data pending makes the kernel send an RST, which would discard
-        // the response we just wrote, so drain first.
-        drain_socket(cfd);
-        ZYNTA_CLOSESOCK(cfd);
     }
 
-    // Send a short error response and close the connection. Used for
-    // every request that does not fit the framing grammar.
+    // Send a short error response. Used for every request that does not
+    // fit the framing grammar. The connection is closed by the caller
+    // (handle_client), which owns the descriptor.
     void fail(int cfd, int status, const std::string& detail) {
         Response res;
         res.status = status;
@@ -658,12 +717,6 @@ private:
         out << "\r\n" << res.body;
         std::string raw_out = out.str();
         send_all(cfd, raw_out.data(), raw_out.size());
-        // The peer may still have unsent request bytes queued (that is
-        // exactly the case for a rejected request). Closing with unread
-        // data pending makes the kernel send an RST, which would discard
-        // the response we just wrote, so drain first.
-        drain_socket(cfd);
-        ZYNTA_CLOSESOCK(cfd);
     }
 
     // Give the connection a receive deadline so a client that stalls

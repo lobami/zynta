@@ -21,6 +21,9 @@
 // =============================================================================
 
 #include <arpa/inet.h>
+#ifdef __linux__
+#include <dirent.h>
+#endif
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -31,6 +34,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -124,6 +128,11 @@ public:
         });
         server_->router().add("GET", "/health", [](const zynta::Request&) {
             return zynta::Response::json(200, "OK", zynta::Value::make_string("ok"));
+        });
+        // A handler that throws: the server must still answer the client
+        // and must not leak the connection's file descriptor.
+        server_->router().add("GET", "/boom", [](const zynta::Request&) -> zynta::Response {
+            throw std::runtime_error("handler blew up");
         });
 
         // The server keeps running until stop() is called, so the
@@ -318,6 +327,124 @@ void test_oversized_body_is_rejected() {
     assert(status_of(res) == 413);
 }
 
+// A handler that throws must not leave the client hanging and must
+// not leak the socket: before the fix the worker swallowed the exception,
+// the client got no answer at all and the descriptor stayed open.
+void test_handler_exception_returns_500() {
+    TestServer srv;
+    RawClient c(srv.port());
+    const std::string req = "GET /boom HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+
+    const std::string res = c.request(req);
+    // read_all() only terminates because the server closed the connection.
+    assert(status_of(res) == 500);
+    assert(!res.empty());
+}
+
+// The number of file descriptors this process currently holds.
+int open_fd_count() {
+#ifdef __linux__
+    DIR* dir = ::opendir("/proc/self/fd");
+    if (!dir) return -1;
+    int count = 0;
+    while (::readdir(dir) != nullptr) ++count;
+    ::closedir(dir);
+    return count;
+#else
+    return -1;
+#endif
+}
+
+// Repeated failing requests must not accumulate descriptors.
+void test_failed_requests_do_not_leak_descriptors() {
+    const int before = open_fd_count();
+    if (before < 0) return;  // not measurable on this platform
+
+    TestServer srv;
+    for (int i = 0; i < 40; ++i) {
+        RawClient c(srv.port());
+        const std::string req = "GET /boom HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        const std::string res = c.request(req);
+        assert(status_of(res) == 500);
+    }
+
+    const int after = open_fd_count();
+    assert(after >= 0);
+    // A small slack for the listening socket and the client sockets that
+    // are closed by their destructors right at the end of the loop.
+    assert(after - before < 8);
+}
+
+// A NUL byte is not a token character: before the fix strchr() matched
+// the terminating NUL of the token set, so the NUL slipped through.
+void test_nul_byte_in_method_is_rejected() {
+    TestServer srv;
+    RawClient c(srv.port());
+    // The NUL is part of the method: the string is built with an explicit
+    // length, because a plain "..." literal would stop at the NUL.
+    const std::string method("GE\0T", 4);
+    std::string req = method + " /health HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n\r\n";
+
+    const std::string res = c.request(req);
+    assert(status_of(res) == 400);
+}
+
+void test_nul_byte_in_header_name_is_rejected() {
+    TestServer srv;
+    RawClient c(srv.port());
+    // The NUL is part of the field name (explicit length, see above).
+    const std::string name("Ho\0st", 5);
+    std::string req = "GET /health HTTP/1.1\r\n";
+    req += name + ": 127.0.0.1\r\n\r\n";
+
+    const std::string res = c.request(req);
+    assert(status_of(res) == 400);
+}
+
+// A request line has exactly three tokens (RFC 9112 §3).
+void test_request_line_with_extra_token_is_rejected() {
+    TestServer srv;
+    RawClient c(srv.port());
+    std::string req = "GET /health HTTP/1.1 extra\r\n";
+    req += "Host: 127.0.0.1\r\n\r\n";
+
+    const std::string res = c.request(req);
+    assert(status_of(res) == 400);
+}
+
+void test_request_line_with_too_few_tokens_is_rejected() {
+    TestServer srv;
+    RawClient c(srv.port());
+    std::string req = "GET /health\r\n";
+    req += "Host: 127.0.0.1\r\n\r\n";
+
+    const std::string res = c.request(req);
+    assert(status_of(res) == 400);
+}
+
+// "HTTP/1.1x" is not a version this server can serve.
+void test_unsupported_http_version_is_rejected() {
+    TestServer srv;
+    RawClient c(srv.port());
+    std::string req = "GET /health HTTP/1.1x\r\n";
+    req += "Host: 127.0.0.1\r\n\r\n";
+
+    const std::string res = c.request(req);
+    assert(status_of(res) == 505);
+}
+
+// HTTP/1.0 has no Host requirement (RFC 9112 §3.2).
+void test_http_1_0_without_host_is_accepted() {
+    TestServer srv;
+    RawClient c(srv.port());
+    const std::string req = "GET /health HTTP/1.0\r\n\r\n";
+
+    const std::string res = c.request(req);
+    assert(status_of(res) == 200);
+    assert(body_of(res) == "\"ok\"");
+}
+
 void test_ordinary_request_still_works() {
     TestServer srv;
     RawClient c(srv.port());
@@ -345,6 +472,14 @@ int main() {
     test_missing_host_is_rejected();
     test_oversized_head_is_rejected();
     test_oversized_body_is_rejected();
+    test_handler_exception_returns_500();
+    test_failed_requests_do_not_leak_descriptors();
+    test_nul_byte_in_method_is_rejected();
+    test_nul_byte_in_header_name_is_rejected();
+    test_request_line_with_extra_token_is_rejected();
+    test_request_line_with_too_few_tokens_is_rejected();
+    test_unsupported_http_version_is_rejected();
+    test_http_1_0_without_host_is_accepted();
     std::printf("http framing tests ok\n");
     return 0;
 }
