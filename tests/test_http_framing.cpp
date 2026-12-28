@@ -662,6 +662,13 @@ void test_slow_handler_still_gets_an_answer() {
     assert(body_of(res) == "\"slow\"");
 }
 
+// The public header must stay source-compatible: `Server s = {};`
+// compiled before this change and has to keep compiling.
+void test_server_is_constructible_from_an_init_list() {
+    zynta::Server s = {};
+    (void)s;
+}
+
 void test_ordinary_request_still_works() {
     TestServer srv;
     RawClient c(srv.port());
@@ -706,6 +713,7 @@ int main() {
     test_non_reading_client_does_not_wedge_the_server();
     test_no_content_response_has_no_body();
     test_slow_handler_still_gets_an_answer();
+    test_server_is_constructible_from_an_init_list();
     std::printf("http framing tests ok\n");
     return 0;
 }

@@ -363,8 +363,10 @@ private:
 class Server {
 public:
     // The worker pool is sized after the machine by default; a caller
-    // (or a test) may ask for a specific number of workers.
-    explicit Server(std::size_t workers = 0)
+    // (or a test) may ask for a specific number of workers. The
+    // constructor is not explicit, so existing code that writes
+    // `Server s = {};` keeps compiling.
+    Server(std::size_t workers = 0)
         : pool_(workers ? workers
                         : std::max<std::size_t>(2, std::thread::hardware_concurrency())) {}
 
@@ -873,7 +875,11 @@ private:
         // Read each timeout once: a concurrent set_timeouts() must not
         // mix the seconds of one value with the microseconds of another.
         const int recv_ms = recv_timeout_ms_.load();
-        const int send_ms = send_timeout_ms_.load();
+        // The send timeout may not be longer than the write budget: the
+        // budget is only checked between two blocking sends, so a longer
+        // send timeout would hold the worker past the budget.
+        const int send_ms = std::min(send_timeout_ms_.load(),
+                                     write_deadline_ms_.load());
         struct timeval tv;
         tv.tv_sec = recv_ms / 1000;
         tv.tv_usec = (recv_ms % 1000) * 1000;
