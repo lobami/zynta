@@ -173,7 +173,11 @@ if [[ -x "$NOVIS" ]]; then
     # variables it needs have to be exported for that child shell.
     export PROJECT_DIR NOVIS_ABS ROOT
     DEV_PID=""
-    trap 'if [[ -n "${DEV_PID:-}" ]]; then kill -- -$DEV_PID 2>/dev/null || true; fi; rm -rf "$PROJECT_DIR"' EXIT
+    # The cleanup trap has to kill the smoke-test servers as well: the
+    # trap set here replaces the one that killed them, and `trap - EXIT`
+    # at the end of the block removed it entirely - so hello_cpp and
+    # rest_api survived the suite and kept their ports bound.
+    trap 'if [[ -n "${DEV_PID:-}" ]]; then kill -- -$DEV_PID 2>/dev/null || true; fi; kill $HTTP_PID $API_PID 2>/dev/null || true; rm -rf "$PROJECT_DIR"' EXIT
 
     cat >"$PROJECT_DIR/app.zynta" <<'APP'
 fn index(req: dict) -> dict:
@@ -248,7 +252,9 @@ TOML
     kill -- -$DEV_PID 2>/dev/null || kill $DEV_PID 2>/dev/null || true
     wait $DEV_PID 2>/dev/null || true
     rm -rf "$PROJECT_DIR"
-    trap - EXIT
+    # Put the original cleanup back in place so the smoke-test servers are
+    # still killed when the suite exits.
+    trap "kill $HTTP_PID $API_PID 2>/dev/null || true" EXIT
 fi
 
 echo "zynta tests: ok"

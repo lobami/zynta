@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -53,12 +54,13 @@ void write_file(const fs::path& path, const std::string& body) {
 
 // Set an environment variable for this process (and therefore for the
 // `novis` child we spawn). putenv() does not copy the string, so the
-// storage has to outlive the call: it is kept in a static slot per name.
+// storage has to outlive the call and must never be moved afterwards:
+// a deque keeps the address of an element stable, and each name is only
+// ever written once, so the pointer putenv() keeps stays valid.
 void set_env(const std::string& name, const std::string& value) {
-    static std::map<std::string, std::string> slots;
-    std::string& slot = slots[name];
-    slot = name + "=" + value;
-    putenv(&slot[0]);
+    static std::deque<std::string> slots;
+    slots.push_back(name + "=" + value);
+    putenv(&slots.back()[0]);
 }
 
 std::string read_file(const fs::path& path) {
@@ -200,6 +202,14 @@ int cmd_dev(int /*argc*/, char** /*argv*/) {
     // file, so a developer can override the config without editing it.
     std::string address = "the address in app.zynta";
     if (fs::exists("zynta.toml")) {
+        // A directory (or any other non-regular file) named zynta.toml
+        // cannot be read as a project file. Opening it would silently
+        // yield an empty file, and an empty file is a valid project file
+        // with no settings - so the server would start on an address the
+        // file never asked for. Say so instead.
+        if (!fs::is_regular_file("zynta.toml")) {
+            die("zynta.toml is not a regular file");
+        }
         zynta::Config config;
         zynta::ConfigResult parsed =
             zynta::parse_config(read_file("zynta.toml"), &config);

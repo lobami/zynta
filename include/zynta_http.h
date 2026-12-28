@@ -394,6 +394,13 @@ public:
     // Bind to host:port and serve until stop() is called. Blocks the
     // current thread. Throws std::runtime_error on bind/listen failure.
     void run(const std::string& host, int port) {
+        // A previous run() may have left an address behind. Clear it, so a
+        // run that fails before it binds does not report the address of an
+        // earlier, unrelated listener.
+        {
+            std::lock_guard<std::mutex> lock(bound_mutex_);
+            bound_address_.clear();
+        }
         // The address is resolved before the socket is created: a host
         // that cannot be resolved must not leave a half-open socket
         // behind.

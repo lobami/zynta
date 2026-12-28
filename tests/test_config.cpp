@@ -141,6 +141,61 @@ int main() {
               "an empty file declares no settings");
     }
 
+    // 9. Two different keys must not look like the same key. The reader
+    //    used to compare the keys as the joined string "section.key", so
+    //    "[a] b.c" and "[a.b] c" collided and a valid file was rejected.
+    {
+        zynta::Config cfg;
+        zynta::ConfigResult res = zynta::parse_config(
+            "[a]\nb.c = 1\n[a.b]\nc = 2\n",
+            &cfg);
+        check(res.ok,
+              "a dotted key and a nested section are different keys: " +
+                  res.message);
+    }
+    {
+        zynta::Config cfg;
+        zynta::ConfigResult res = zynta::parse_config(
+            "db.url = 1\n[db]\nurl = 2\n",
+            &cfg);
+        check(res.ok,
+              "a top level dotted key and a section key are different keys: " +
+                  res.message);
+    }
+
+    // 10. A header the reader does not support is a loud error. Treating
+    //     "[[server]]" as an unknown section would drop every setting
+    //     under it, and the server would then bind to an address the file
+    //     never asked for.
+    {
+        zynta::Config cfg;
+        zynta::ConfigResult res = zynta::parse_config(
+            "[[server]]\nport = 8080\n",
+            &cfg);
+        check(!res.ok, "an array of tables header is rejected");
+        check(res.message.find("line 1") != std::string::npos,
+              "the error names the line: " + res.message);
+    }
+    {
+        zynta::Config cfg;
+        zynta::ConfigResult res = zynta::parse_config(
+            "[\"server\"]\nport = 8080\n",
+            &cfg);
+        check(!res.ok, "a quoted section header is rejected");
+    }
+
+    // 11. A port that is far too large is out of range, not "not a
+    //     number": the user has to look at the value, not for a typo.
+    {
+        zynta::Config cfg;
+        zynta::ConfigResult res = zynta::parse_config(
+            "[server]\nport = 99999999999999999999\n",
+            &cfg);
+        check(!res.ok, "a port beyond the range of a number is rejected");
+        check(res.message.find("65535") != std::string::npos,
+              "the error states the valid range: " + res.message);
+    }
+
     if (failures == 0) {
         std::printf("zynta_config tests: ok\n");
         return 0;

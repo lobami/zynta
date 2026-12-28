@@ -30,7 +30,9 @@
 
 #include <cctype>
 #include <cstdlib>
+#include <set>
 #include <string>
+#include <utility>
 
 namespace zynta {
 
@@ -39,6 +41,7 @@ struct ConfigValue {
     std::string text;      // the value with the quotes stripped
     bool quoted = false;   // true when the value was written as a string
     bool numeric = false;  // true when the value is a plain integer
+    bool overflow = false; // true when the digits do not fit in a long long
     long long integer = 0;
 };
 
@@ -92,8 +95,13 @@ inline std::string strip_comment(const std::string& line) {
     return line;
 }
 
-// True when the text is a plain (optionally signed) integer.
-inline bool parse_integer(const std::string& text, long long* out) {
+// True when the text is a plain (optionally signed) integer. A number that
+// does not fit in a long long is reported through `overflow` instead of
+// being mistaken for a word: the caller can then say "out of range"
+// rather than "not a number".
+inline bool parse_integer(const std::string& text, long long* out,
+                           bool* overflow = nullptr) {
+    if (overflow) *overflow = false;
     if (text.empty()) return false;
     std::size_t i = 0;
     bool negative = false;
@@ -105,8 +113,14 @@ inline bool parse_integer(const std::string& text, long long* out) {
     long long value = 0;
     for (; i < text.size(); ++i) {
         if (!std::isdigit(static_cast<unsigned char>(text[i]))) return false;
-        value = value * 10 + (text[i] - '0');
-        if (value > 1000000000LL) return false;  // far beyond any port
+        const int digit = text[i] - '0';
+        // Guard the multiplication: without it a long run of digits would
+        // overflow the signed range and wrap around.
+        if (value > (9223372036854775807LL - digit) / 10) {
+            if (overflow) *overflow = true;
+            return false;
+        }
+        value = value * 10 + digit;
     }
     *out = negative ? -value : value;
     return true;
@@ -135,9 +149,19 @@ inline bool parse_value(const std::string& raw, ConfigValue* out,
         return false;
     }
     long long number = 0;
-    if (parse_integer(v, &number)) {
+    bool overflow = false;
+    if (parse_integer(v, &number, &overflow)) {
         out->numeric = true;
         out->integer = number;
+        out->text = v;
+        return true;
+    }
+    if (overflow) {
+        // The text is a number, just a far too large one. Reporting it as
+        // a word would send the user looking for a typo instead of for the
+        // value that does not fit.
+        out->numeric = true;
+        out->overflow = true;
         out->text = v;
         return true;
     }
@@ -154,7 +178,10 @@ inline bool parse_value(const std::string& raw, ConfigValue* out,
 inline ConfigResult parse_config(const std::string& text, Config* out) {
     ConfigResult result;
     std::string section;
-    std::string seen_keys;  // "section.key" of the keys already defined
+    // The keys already defined, as (section, key) pairs. The pairs are
+    // compared as pairs, not as a joined "section.key" string: joining
+    // them would make "[a] b.c" and "[a.b] c" look like the same key.
+    std::set<std::pair<std::string, std::string>> seen_keys;
 
     std::size_t pos = 0;
     int line_no = 0;
@@ -167,7 +194,15 @@ inline ConfigResult parse_config(const std::string& text, Config* out) {
 
         if (!line.empty()) {
             if (line.front() == '[') {
-                if (line.back() != ']') {
+                // A section header is a bare name in brackets: "[server]".
+                // An array of tables ("[[server]]") and a quoted name
+                // ("["server"]") are not part of the subset this reader
+                // supports, and silently treating them as an unknown
+                // section would drop every setting under them - the
+                // server would then serve on an address the file never
+                // asked for.
+                if (line.back() != ']' || line.size() < 3 ||
+                    line[1] == '[' || line[1] == '"' || line[1] == '\'') {
                     result.ok = false;
                     result.message = "line " + std::to_string(line_no) +
                                      ": malformed section header";
@@ -196,14 +231,12 @@ inline ConfigResult parse_config(const std::string& text, Config* out) {
                     return result;
                 }
                 std::string full_key = section.empty() ? key : section + "." + key;
-                if (seen_keys.find("\n" + full_key + "\n") != std::string::npos) {
+                if (!seen_keys.insert(std::make_pair(section, key)).second) {
                     result.ok = false;
                     result.message = "line " + std::to_string(line_no) +
                                      ": duplicate key '" + full_key + "'";
                     return result;
                 }
-                seen_keys += "\n" + full_key + "\n";
-
                 ConfigValue value;
                 std::string err;
                 if (!parse_value(line.substr(eq + 1), &value, &err)) {
@@ -218,7 +251,21 @@ inline ConfigResult parse_config(const std::string& text, Config* out) {
                     out->server.host = value.text;
                 } else if (section == "server" && key == "port") {
                     long long port = 0;
-                    if (!value.numeric || !parse_integer(value.text, &port)) {
+                    if (!value.numeric) {
+                        result.ok = false;
+                        result.message = "line " + std::to_string(line_no) +
+                                         ": server.port must be a number, got '" +
+                                         value.text + "'";
+                        return result;
+                    }
+                    if (value.overflow) {
+                        result.ok = false;
+                        result.message = "line " + std::to_string(line_no) +
+                                         ": server.port must be between 0 and 65535, got '" +
+                                         value.text + "'";
+                        return result;
+                    }
+                    if (!parse_integer(value.text, &port)) {
                         result.ok = false;
                         result.message = "line " + std::to_string(line_no) +
                                          ": server.port must be a number, got '" +
