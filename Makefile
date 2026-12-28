@@ -72,7 +72,7 @@ rest_api: examples/rest_api.cpp include/zynta_http.h include/zynta_json.h includ
 # The user-facing `zynta` CLI. Built from src/zynta_cli.cpp; does not
 # link against libzynta because it's just a templating tool that
 # shells out to `novis zynta-serve` for dev mode.
-bin/zynta: src/zynta_cli.cpp
+bin/zynta: src/zynta_cli.cpp include/zynta_config.h
 	@mkdir -p bin
 	$(CXX) $(CXXFLAGS) -o $@ $<
 

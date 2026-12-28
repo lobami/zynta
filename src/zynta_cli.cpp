@@ -21,6 +21,8 @@
 #include <string>
 #include <vector>
 
+#include "zynta_config.h"
+
 namespace fs = std::filesystem;
 
 namespace {
@@ -47,6 +49,24 @@ void write_file(const fs::path& path, const std::string& body) {
     std::ofstream f(path);
     if (!f) die("cannot write " + path.string());
     f << body;
+}
+
+// Set an environment variable for this process (and therefore for the
+// `novis` child we spawn). putenv() does not copy the string, so the
+// storage has to outlive the call: it is kept in a static slot per name.
+void set_env(const std::string& name, const std::string& value) {
+    static std::map<std::string, std::string> slots;
+    std::string& slot = slots[name];
+    slot = name + "=" + value;
+    putenv(&slot[0]);
+}
+
+std::string read_file(const fs::path& path) {
+    std::ifstream f(path);
+    if (!f) die("cannot read " + path.string());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
 }
 
 // Render a template by replacing {{var}} placeholders. Keep it simple —
@@ -171,7 +191,38 @@ int cmd_new(int argc, char** argv) {
 int cmd_dev(int /*argc*/, char** /*argv*/) {
     // shell out to `novis zynta-serve app.zynta`. We assume `novis` is on PATH.
     if (!fs::exists("app.zynta")) die("no app.zynta in current directory");
-    say("starting zynta dev server (novis zynta-serve app.zynta)");
+
+    // The project file (zynta.toml) decides the address the server binds
+    // to and the database the app talks to. Both are handed to the novis
+    // runtime through the environment: ZYNTA_HOST / ZYNTA_PORT override
+    // the address written in the app source, ZYNTA_DB_URL selects the
+    // database. An environment variable that is already set wins over the
+    // file, so a developer can override the config without editing it.
+    std::string address = "the address in app.zynta";
+    if (fs::exists("zynta.toml")) {
+        zynta::Config config;
+        zynta::ConfigResult parsed =
+            zynta::parse_config(read_file("zynta.toml"), &config);
+        if (!parsed.ok) die("zynta.toml: " + parsed.message);
+
+        if (config.server.has_host && !std::getenv("ZYNTA_HOST")) {
+            set_env("ZYNTA_HOST", config.server.host);
+        }
+        if (config.server.has_port && !std::getenv("ZYNTA_PORT")) {
+            set_env("ZYNTA_PORT", std::to_string(config.server.port));
+        }
+        if (config.db.has_url && !std::getenv("ZYNTA_DB_URL")) {
+            set_env("ZYNTA_DB_URL", config.db.url);
+        }
+        if (config.server.has_host || config.server.has_port) {
+            std::string host = config.server.has_host ? config.server.host : "127.0.0.1";
+            int port = config.server.has_port ? config.server.port : 8080;
+            address = "http://" + host + ":" + std::to_string(port);
+        }
+    }
+
+    say("starting zynta dev server on " + address +
+        " (novis zynta-serve app.zynta)");
     return std::system("novis zynta-serve app.zynta");
 }
 

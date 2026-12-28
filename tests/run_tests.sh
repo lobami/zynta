@@ -138,6 +138,12 @@ fi
     -o /tmp/zynta_test_db_errors
 /tmp/zynta_test_db_errors
 
+# 4f. zynta.toml reader tests. The project file is what tells the dev
+#     server the address to bind to and the database to talk to, so a
+#     malformed file must be rejected loudly instead of being ignored.
+"$CXX_BIN" -std=c++17 -O2 -Iinclude tests/test_config.cpp -o /tmp/zynta_test_config
+/tmp/zynta_test_config
+
 # 5. No-vis stdlib smoke: dict literal works as the zynta body type
 NOVIS="${NOVIS_DIR:-../novis}/novis"
 if [[ -x "$NOVIS" ]]; then
@@ -147,6 +153,96 @@ if [[ -x "$NOVIS" ]]; then
         echo "stdlib_demo output mismatch: $out" >&2
         exit 1
     fi
+fi
+
+# 6. The project file drives the dev server. `zynta dev` reads the
+#    [server] section of zynta.toml and hands the address to the novis
+#    runtime, which binds to it instead of the address written in the app
+#    source. The flow is only meaningful with a real novis binary, so it
+#    is skipped when the sibling novis checkout is not built.
+if [[ -x "$NOVIS" ]]; then
+    PROJECT_DIR="$(mktemp -d)"
+    NOVIS_ABS="$(cd "$(dirname "$NOVIS")" && pwd)/$(basename "$NOVIS")"
+    # The dev server runs in its own process group (setsid below); the
+    # variables it needs have to be exported for that child shell.
+    export PROJECT_DIR NOVIS_ABS ROOT
+    DEV_PID=""
+    trap 'if [[ -n "${DEV_PID:-}" ]]; then kill -- -$DEV_PID 2>/dev/null || true; fi; rm -rf "$PROJECT_DIR"' EXIT
+
+    cat >"$PROJECT_DIR/app.zynta" <<'APP'
+fn index(req: dict) -> dict:
+    return {"ok": true}
+
+app: int = zynta_app_new()
+zynta_route(app, "GET", "/", index)
+zynta_run(app, "127.0.0.1", 18920)
+APP
+
+    # 6a. The port from zynta.toml wins over the address in the source.
+    cat >"$PROJECT_DIR/zynta.toml" <<'TOML'
+[server]
+host = "127.0.0.1"
+port = 18921
+TOML
+
+    setsid bash -c 'cd "$PROJECT_DIR" && PATH="$(dirname "$NOVIS_ABS"):$PATH" "$ROOT/bin/zynta" dev' \
+        >/tmp/zynta_dev_config.log 2>&1 &
+    DEV_PID=$!
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        if curl -s --max-time 1 http://127.0.0.1:18921/ >/dev/null 2>&1; then break; fi
+        sleep 0.5
+    done
+    got="$(curl -s --max-time 2 http://127.0.0.1:18921/)"
+    if [[ "$got" != *'"ok":true'* ]]; then
+        echo "zynta dev did not serve on the zynta.toml port 18921: $got" >&2
+        cat /tmp/zynta_dev_config.log >&2
+        exit 1
+    fi
+    # The address in the source must not be served any more: the config
+    # replaced it, it did not add a second listener.
+    if curl -s --max-time 1 http://127.0.0.1:18920/ >/dev/null 2>&1; then
+        echo "zynta dev still answers on the source default port 18920" >&2
+        exit 1
+    fi
+    kill -- -$DEV_PID 2>/dev/null || kill $DEV_PID 2>/dev/null || true
+    wait $DEV_PID 2>/dev/null || true
+
+    # 6b. A malformed port is a loud error, not a silent fallback.
+    cat >"$PROJECT_DIR/zynta.toml" <<'TOML'
+[server]
+port = eighty
+TOML
+    if ( cd "$PROJECT_DIR" && PATH="$(dirname "$NOVIS_ABS"):$PATH" "$ROOT/bin/zynta" dev ) \
+        >/tmp/zynta_dev_bad_config.log 2>&1; then
+        echo "zynta dev should refuse to start with a malformed port" >&2
+        cat /tmp/zynta_dev_bad_config.log >&2
+        exit 1
+    fi
+    if ! grep -q "server.port" /tmp/zynta_dev_bad_config.log; then
+        echo "zynta dev did not report the malformed port:" >&2
+        cat /tmp/zynta_dev_bad_config.log >&2
+        exit 1
+    fi
+
+    # 6c. Without a project file the app keeps the address in its source.
+    rm -f "$PROJECT_DIR/zynta.toml"
+    setsid bash -c 'cd "$PROJECT_DIR" && PATH="$(dirname "$NOVIS_ABS"):$PATH" "$ROOT/bin/zynta" dev' \
+        >/tmp/zynta_dev_no_config.log 2>&1 &
+    DEV_PID=$!
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        if curl -s --max-time 1 http://127.0.0.1:18920/ >/dev/null 2>&1; then break; fi
+        sleep 0.5
+    done
+    got="$(curl -s --max-time 2 http://127.0.0.1:18920/)"
+    if [[ "$got" != *'"ok":true'* ]]; then
+        echo "zynta dev without a zynta.toml did not serve on 18920: $got" >&2
+        cat /tmp/zynta_dev_no_config.log >&2
+        exit 1
+    fi
+    kill -- -$DEV_PID 2>/dev/null || kill $DEV_PID 2>/dev/null || true
+    wait $DEV_PID 2>/dev/null || true
+    rm -rf "$PROJECT_DIR"
+    trap - EXIT
 fi
 
 echo "zynta tests: ok"
