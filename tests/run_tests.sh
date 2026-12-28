@@ -123,6 +123,13 @@ fi
     tests/test_json_numbers.cpp src/zynta_json.cpp -o /tmp/zynta_test_json_numbers_fallback
 /tmp/zynta_test_json_numbers_fallback
 
+# 4d. HTTP request-framing regression tests. These talk raw TCP, so they
+# exercise the wire format the server parses (header name case,
+# Content-Length grammar, oversized head/body) rather than a normalised
+# client request.
+"$CXX_BIN" -std=c++17 -O2 -Iinclude tests/test_http_framing.cpp src/zynta_json.o -o /tmp/zynta_test_http_framing
+/tmp/zynta_test_http_framing
+
 # 5. No-vis stdlib smoke: dict literal works as the zynta body type
 NOVIS="${NOVIS_DIR:-../novis}/novis"
 if [[ -x "$NOVIS" ]]; then
