@@ -232,13 +232,10 @@ inline ConfigResult parse_config(const std::string& text, Config* out) {
                                      ": malformed section header";
                     return result;
                 }
+                // is_bare_section_header() has already refused a
+                // header whose name is empty, so the name read here is
+                // never empty.
                 section = trim(line.substr(1, line.size() - 2));
-                if (section.empty()) {
-                    result.ok = false;
-                    result.message = "line " + std::to_string(line_no) +
-                                     ": empty section name";
-                    return result;
-                }
             } else {
                 std::size_t eq = line.find('=');
                 if (eq == std::string::npos) {

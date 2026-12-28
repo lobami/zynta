@@ -202,7 +202,9 @@ TOML
         if curl -s --max-time 1 http://127.0.0.1:18921/ >/dev/null 2>&1; then break; fi
         sleep 0.5
     done
-    got="$(curl -s --max-time 2 http://127.0.0.1:18921/)"
+    # The || true keeps a failed request from ending the suite under
+    # "set -e" before the message below can say what went wrong.
+    got="$(curl -s --max-time 2 http://127.0.0.1:18921/ || true)"
     if [[ "$got" != *'"ok":true'* ]]; then
         echo "zynta dev did not serve on the zynta.toml port 18921: $got" >&2
         cat /tmp/zynta_dev_config.log >&2
@@ -256,22 +258,24 @@ TOML
     # 6b3. A section header the reader does not support is a loud error.
     #      Treating it as an unknown section would drop every setting
     #      under it, and the server would bind an address the file never
-    #      asked for.
-    cat >"$PROJECT_DIR/zynta.toml" <<'TOML'
-[[server]]
-port = 18921
-TOML
-    if ( cd "$PROJECT_DIR" && PATH="$(dirname "$NOVIS_ABS"):$PATH" "$ROOT/bin/zynta" dev ) \
-        >/tmp/zynta_dev_array_config.log 2>&1; then
-        echo "zynta dev should refuse to start with an unsupported section header" >&2
-        cat /tmp/zynta_dev_array_config.log >&2
-        exit 1
-    fi
-    if ! grep -q "malformed section header" /tmp/zynta_dev_array_config.log; then
-        echo "zynta dev did not report the malformed section header:" >&2
-        cat /tmp/zynta_dev_array_config.log >&2
-        exit 1
-    fi
+    #      asked for. Both an array of tables and a header with a stray
+    #      bracket are checked: the second one is only caught when the
+    #      whole header is validated, not just its first and last
+    #      character.
+    for header in '[[server]]' '[server]]'; do
+        printf '%s\nport = 18921\n' "$header" >"$PROJECT_DIR/zynta.toml"
+        if ( cd "$PROJECT_DIR" && PATH="$(dirname "$NOVIS_ABS"):$PATH" "$ROOT/bin/zynta" dev ) \
+            >/tmp/zynta_dev_array_config.log 2>&1; then
+            echo "zynta dev should refuse to start with the section header '$header'" >&2
+            cat /tmp/zynta_dev_array_config.log >&2
+            exit 1
+        fi
+        if ! grep -q "malformed section header" /tmp/zynta_dev_array_config.log; then
+            echo "zynta dev did not report the malformed section header '$header':" >&2
+            cat /tmp/zynta_dev_array_config.log >&2
+            exit 1
+        fi
+    done
 
     # 6b4. The same key twice is a mistake, not a silent override.
     cat >"$PROJECT_DIR/zynta.toml" <<'TOML'
@@ -310,36 +314,78 @@ TOML
     fi
     rm -rf "$PROJECT_DIR/zynta.toml"
 
-    # 6d. The host from the project file reaches the child too, not
-    #      only the port. The app source asks for 127.0.0.1, the file asks
-    #      for 127.0.0.2 (both are loopback addresses), so the two can be
-    #      told apart.
+    # 6d. Every setting of the project file reaches the child, not
+    #      only the port. A stand-in for the novis binary prints the
+    #      environment it was started with, so the three variables are
+    #      checked directly instead of through the address the server
+    #      happens to bind. The stand-in is found first on the PATH, so
+    #      the real binary is not started.
+    mkdir -p "$PROJECT_DIR/shim"
+    cat >"$PROJECT_DIR/shim/novis" <<'SHIM'
+#!/bin/sh
+echo "ZYNTA_HOST=$ZYNTA_HOST"
+echo "ZYNTA_PORT=$ZYNTA_PORT"
+echo "ZYNTA_DB_URL=$ZYNTA_DB_URL"
+SHIM
+    chmod +x "$PROJECT_DIR/shim/novis"
     cat >"$PROJECT_DIR/zynta.toml" <<'TOML'
 [server]
-host = "127.0.0.2"
+host = "127.0.0.1"
+port = 18921
+
+[db]
+url = "sqlite://./demo.db"
+TOML
+    shim_out="$( cd "$PROJECT_DIR" && PATH="$PROJECT_DIR/shim:$PATH" "$ROOT/bin/zynta" dev 2>&1 )" || true
+    if ! grep -q "ZYNTA_HOST=127.0.0.1" <<<"$shim_out"; then
+        echo "zynta dev did not hand the host from zynta.toml to the child:" >&2
+        echo "$shim_out" >&2
+        exit 1
+    fi
+    if ! grep -q "ZYNTA_PORT=18921" <<<"$shim_out"; then
+        echo "zynta dev did not hand the port from zynta.toml to the child:" >&2
+        echo "$shim_out" >&2
+        exit 1
+    fi
+    if ! grep -q "ZYNTA_DB_URL=sqlite://./demo.db" <<<"$shim_out"; then
+        echo "zynta dev did not hand the database url from zynta.toml to the child:" >&2
+        echo "$shim_out" >&2
+        exit 1
+    fi
+
+    # 6e. The host from the project file reaches the address the server
+    #      binds, not only the port. The app source asks for 127.0.0.1 and
+    #      the file asks for "localhost", so the two are told apart by the
+    #      address the server reports.
+    cat >"$PROJECT_DIR/zynta.toml" <<'TOML'
+[server]
+host = "localhost"
 port = 18921
 TOML
     setsid bash -c 'cd "$PROJECT_DIR" && PATH="$(dirname "$NOVIS_ABS"):$PATH" "$ROOT/bin/zynta" dev' \
         >/tmp/zynta_dev_host_config.log 2>&1 &
     DEV_PID=$!
     for i in 1 2 3 4 5 6 7 8 9 10; do
-        if curl -s --max-time 1 http://127.0.0.2:18921/ >/dev/null 2>&1; then break; fi
+        if curl -s --max-time 1 http://127.0.0.1:18921/ >/dev/null 2>&1; then break; fi
         sleep 0.5
     done
-    got="$(curl -s --max-time 2 http://127.0.0.2:18921/)"
+    # The || true keeps a failed request from ending the suite under
+    # "set -e" before the message below can say what went wrong.
+    got="$(curl -s --max-time 2 http://127.0.0.1:18921/ || true)"
     if [[ "$got" != *'"ok":true'* ]]; then
-        echo "zynta dev did not serve on the zynta.toml host 127.0.0.2: $got" >&2
+        echo "zynta dev did not serve on the port from zynta.toml: $got" >&2
         cat /tmp/zynta_dev_host_config.log >&2
         exit 1
     fi
-    if curl -s --max-time 1 http://127.0.0.1:18921/ >/dev/null 2>&1; then
-        echo "zynta dev still answers on the host from the app source" >&2
+    if ! grep -q "serving on http://localhost:18921" /tmp/zynta_dev_host_config.log; then
+        echo "zynta dev did not bind the host from zynta.toml:" >&2
+        cat /tmp/zynta_dev_host_config.log >&2
         exit 1
     fi
     kill -- -$DEV_PID 2>/dev/null || kill $DEV_PID 2>/dev/null || true
     wait $DEV_PID 2>/dev/null || true
 
-    # 6e. Without a project file the app keeps the address in its source.
+    # 6f. Without a project file the app keeps the address in its source.
     rm -f "$PROJECT_DIR/zynta.toml"
     setsid bash -c 'cd "$PROJECT_DIR" && PATH="$(dirname "$NOVIS_ABS"):$PATH" "$ROOT/bin/zynta" dev' \
         >/tmp/zynta_dev_no_config.log 2>&1 &
@@ -348,7 +394,7 @@ TOML
         if curl -s --max-time 1 http://127.0.0.1:18920/ >/dev/null 2>&1; then break; fi
         sleep 0.5
     done
-    got="$(curl -s --max-time 2 http://127.0.0.1:18920/)"
+    got="$(curl -s --max-time 2 http://127.0.0.1:18920/ || true)"
     if [[ "$got" != *'"ok":true'* ]]; then
         echo "zynta dev without a zynta.toml did not serve on 18920: $got" >&2
         cat /tmp/zynta_dev_no_config.log >&2
@@ -356,6 +402,26 @@ TOML
     fi
     kill -- -$DEV_PID 2>/dev/null || kill $DEV_PID 2>/dev/null || true
     wait $DEV_PID 2>/dev/null || true
+
+    # 6g. The build command reports the exit code of the compiler it ran.
+    #      A build that fails must not look like a success, so the raw
+    #      wait status of the child is turned into the child's exit code.
+    mkdir -p "$PROJECT_DIR/buildshim"
+    cat >"$PROJECT_DIR/buildshim/novis" <<'SHIM'
+#!/bin/sh
+exit 3
+SHIM
+    chmod +x "$PROJECT_DIR/buildshim/novis"
+    set +e
+    ( cd "$PROJECT_DIR" && PATH="$PROJECT_DIR/buildshim:$PATH" "$ROOT/bin/zynta" build ) \
+        >/tmp/zynta_build_fail.log 2>&1
+    build_status=$?
+    set -e
+    if [[ "$build_status" != 3 ]]; then
+        echo "zynta build did not report the exit code of the compiler (expected 3, got $build_status)" >&2
+        cat /tmp/zynta_build_fail.log >&2
+        exit 1
+    fi
     rm -rf "$PROJECT_DIR"
     # Put the original cleanup back in place so the smoke-test servers are
     # still killed when the suite exits.

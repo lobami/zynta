@@ -34,7 +34,9 @@ namespace fs = std::filesystem;
 
 namespace {
 
-void die(const std::string& msg) {
+// die() never returns, so the compiler knows a function that ends
+// with a call to it has no missing return.
+[[noreturn]] void die(const std::string& msg) {
     std::fprintf(stderr, "\033[1;31merror:\033[0m %s\n", msg.c_str());
     std::exit(1);
 }
@@ -284,7 +286,13 @@ int cmd_build(int argc, char** argv) {
     if (!fs::exists("app.zynta")) die("no app.zynta in current directory");
     (void)argc; (void)argv;
     say("compiling app.zynta to a native binary");
-    return std::system("novis build app.zynta -o build/app");
+    // std::system() returns the wait status, not the exit code. Passing
+    // that raw status on would report a failed build as a success.
+    const int status = std::system("novis build app.zynta -o build/app");
+    if (status == -1) {
+        die("could not run 'novis build app.zynta -o build/app'");
+    }
+    return exit_status_of(status);
 }
 
 int cmd_help() {
