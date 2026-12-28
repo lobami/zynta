@@ -173,7 +173,14 @@ public:
             r.status = 200;
             r.reason = "OK";
             r.headers["Content-Type"] = "application/octet-stream";
-            r.body.assign(4 * 1024 * 1024, 'x');
+            r.body.assign(16 * 1024 * 1024, 'x');
+            return r;
+        });
+        // A response that must not carry a body.
+        server_->router().add("GET", "/nocontent", [](const zynta::Request&) {
+            zynta::Response r;
+            r.status = 204;
+            r.reason = "No Content";
             return r;
         });
 
@@ -587,27 +594,52 @@ void test_request_head_timeout_returns_408() {
 }
 
 // A client that asks for a big body and never reads the answer must not
-// pin a worker thread for good: the send deadline releases it, so the
-// server keeps serving everybody else.
+// pin a worker thread and a descriptor for good: the write deadline
+// releases both, so the server keeps serving everybody else.
 void test_non_reading_client_does_not_wedge_the_server() {
     TestServer srv;
-    srv.set_timeouts(500, 500, 5000);
+    srv.set_timeouts(500, 500, 3000);
 
-    // One non-reading client per worker thread: without a send deadline
-    // every worker would be stuck in send() and the server would be
-    // wedged for good.
+    // One non-reading client per worker thread (capped, so the test does
+    // not need hundreds of megabytes): without a write deadline every
+    // worker would be stuck in send() and the server would be wedged for
+    // good.
     const int workers = std::max(2, static_cast<int>(std::thread::hardware_concurrency()));
+    const int clients = std::min(workers, 4);
     std::vector<std::unique_ptr<RawClient>> stuck;
-    for (int i = 0; i < workers; ++i) {
+    for (int i = 0; i < clients; ++i) {
         stuck.push_back(std::unique_ptr<RawClient>(new RawClient(srv.port())));
+        // The body does not fit into the socket buffers, so the server
+        // cannot finish the write while this client does not read.
         stuck.back()->send_raw("GET /big HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     }
-    // Give the server time to hit its send deadline and let the workers go.
-    std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+    // Wait until the server has taken the connections in.
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    const int during = open_fd_count();
+
+    // Past the write deadline the server has to give up on these writes
+    // and release the connections.
+    std::this_thread::sleep_for(std::chrono::milliseconds(5000));
+    const int after = open_fd_count();
+    if (during >= 0 && after >= 0) {
+        // Every stuck connection took a descriptor on the server side;
+        // they have to be gone now.
+        assert(after < during);
+    }
 
     RawClient c(srv.port());
     const std::string res = c.request("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     assert(status_of(res) == 200);
+}
+
+// A 204 response carries neither a body nor a Content-Length.
+void test_no_content_response_has_no_body() {
+    TestServer srv;
+    RawClient c(srv.port());
+    const std::string res = c.request("GET /nocontent HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert(status_of(res) == 204);
+    assert(res.find("Content-Length") == std::string::npos);
+    assert(body_of(res).empty());
 }
 
 void test_ordinary_request_still_works() {
@@ -652,6 +684,7 @@ int main() {
     test_raw_utf8_target_is_accepted();
     test_request_head_timeout_returns_408();
     test_non_reading_client_does_not_wedge_the_server();
+    test_no_content_response_has_no_body();
     std::printf("http framing tests ok\n");
     return 0;
 }

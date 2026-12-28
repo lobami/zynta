@@ -144,6 +144,10 @@ constexpr int kRequestDeadlineMs = 30000;
 // RST, which can throw away the response we just wrote.
 constexpr std::size_t kMaxDrainBytes = 16 * 1024 * 1024;
 
+// The drain must not keep a worker busy forever: a peer that keeps
+// streaming gets at most this long to be read out.
+constexpr int kDrainTimeoutMs = 1000;
+
 // The reason phrase that goes with a status code (RFC 9110 §15.1). Only
 // the codes this server can actually emit are listed.
 inline const char* http_reason_phrase(int status) {
@@ -360,9 +364,9 @@ public:
     // They are settable so a test (or an application with different
     // needs) can use shorter values than the defaults.
     void set_timeouts(int recv_ms, int send_ms, int deadline_ms) {
-        recv_timeout_ms_ = recv_ms;
-        send_timeout_ms_ = send_ms;
-        deadline_ms_ = deadline_ms;
+        recv_timeout_ms_.store(recv_ms);
+        send_timeout_ms_.store(send_ms);
+        deadline_ms_.store(deadline_ms);
     }
 
     // Bind to host:port and serve until stop() is called. Blocks the
@@ -483,7 +487,7 @@ private:
         // does not pipeline) would still be queued. Closing with unread
         // data pending makes the kernel send an RST, which would discard
         // the response we just wrote, so drain first.
-        drain_socket(cfd);
+        drain_socket(cfd, kDrainTimeoutMs);
         ZYNTA_CLOSESOCK(cfd);
     }
 
@@ -647,7 +651,7 @@ private:
                 // The Host field carries a host and an optional port; a
                 // space inside it means the request line was split
                 // wrongly (RFC 9112 §3.2).
-                if (v.find(' ') != std::string::npos) {
+                if (v.find_first_of(" \t") != std::string::npos) {
                     fail(cfd, 400, "malformed Host header");
                     return;
                 }
@@ -655,12 +659,18 @@ private:
                 has_transfer_encoding = true;
             }
             // Repeated fields are combined per RFC 9110 §5.3: the first
-            // spelling names the field, the values are joined with ", ".
-            // The framing-relevant fields (Content-Length, Host,
-            // Transfer-Encoding) never reach this point twice.
+            // spelling names the field, the values are joined. Cookie
+            // fields use "; " (RFC 6265 §5.4), a second Content-Type is
+            // ignored because a message must not carry more than one
+            // (RFC 9110 §8.3). The framing-relevant fields (Content-Length,
+            // Host, Transfer-Encoding) never reach this point twice.
             auto existing = req.headers.find(k);
             if (existing == req.headers.end()) {
                 req.headers[k] = v;
+            } else if (lk == "content-type") {
+                // Keep the first one.
+            } else if (lk == "cookie") {
+                existing->second += "; " + v;
             } else {
                 existing->second += ", " + v;
             }
@@ -711,7 +721,8 @@ private:
             if (expect != req.headers.end() &&
                 ascii_lower(trim_ows(expect->second)) == "100-continue") {
                 static const char kContinue[] = "HTTP/1.1 100 Continue\r\n\r\n";
-                send_all(cfd, kContinue, sizeof(kContinue) - 1);
+                send_all(cfd, kContinue, sizeof(kContinue) - 1, started,
+                         deadline_ms_.load());
             }
             while (body.size() < want) {
                 if (request_deadline_exceeded(started)) {
@@ -781,11 +792,21 @@ private:
             if (lk == "content-length" || lk == "connection") continue;
             out << k << ": " << v << "\r\n";
         }
-        out << "Content-Length: " << res.body.size() << "\r\n";
+        // A response that must not carry a body (1xx, 204, 304) states no
+        // length and carries no body (RFC 9110 §15).
+        const bool body_allowed = !(res.status >= 100 && res.status < 200) &&
+                                  res.status != 204 && res.status != 304;
+        if (body_allowed) {
+            out << "Content-Length: " << res.body.size() << "\r\n";
+        }
         out << "Connection: close\r\n";
-        out << "\r\n" << res.body;
+        out << "\r\n";
+        if (body_allowed) out << res.body;
         std::string raw_out = out.str();
-        send_all(cfd, raw_out.data(), raw_out.size());
+        // The write is bounded by the request deadline: a client that
+        // reads slowly must not keep this worker for the whole transfer.
+        send_all(cfd, raw_out.data(), raw_out.size(), started,
+                 deadline_ms_.load());
     }
 
     // Send a short error response. Used for every request that does not
@@ -806,7 +827,10 @@ private:
         out << "Connection: close\r\n";
         out << "\r\n" << res.body;
         std::string raw_out = out.str();
-        send_all(cfd, raw_out.data(), raw_out.size());
+        // The error response is small; the send timeout is enough to
+        // bound the write when the peer does not read at all.
+        send_all(cfd, raw_out.data(), raw_out.size(),
+                 std::chrono::steady_clock::now(), send_timeout_ms_.load());
     }
 
     // Give the connection a receive deadline so a client that stalls
@@ -815,20 +839,20 @@ private:
     // worker thread either.
     void configure_socket(int cfd) {
 #ifdef _WIN32
-        DWORD tv = static_cast<DWORD>(recv_timeout_ms_);
+        DWORD tv = static_cast<DWORD>(recv_timeout_ms_.load());
         ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO,
                      reinterpret_cast<const char*>(&tv), sizeof(tv));
-        DWORD stv = static_cast<DWORD>(send_timeout_ms_);
+        DWORD stv = static_cast<DWORD>(send_timeout_ms_.load());
         ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO,
                      reinterpret_cast<const char*>(&stv), sizeof(stv));
 #else
         struct timeval tv;
-        tv.tv_sec = recv_timeout_ms_ / 1000;
-        tv.tv_usec = (recv_timeout_ms_ % 1000) * 1000;
+        tv.tv_sec = recv_timeout_ms_.load() / 1000;
+        tv.tv_usec = (recv_timeout_ms_.load() % 1000) * 1000;
         ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         struct timeval stv;
-        stv.tv_sec = send_timeout_ms_ / 1000;
-        stv.tv_usec = (send_timeout_ms_ % 1000) * 1000;
+        stv.tv_sec = send_timeout_ms_.load() / 1000;
+        stv.tv_usec = (send_timeout_ms_.load() % 1000) * 1000;
         ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
 #ifndef MSG_NOSIGNAL
         // macOS/BSD have no MSG_NOSIGNAL; the equivalent is a socket
@@ -847,10 +871,13 @@ private:
     // The drain must not block: the peer may have nothing more to send.
     // A zero-timeout select() says whether there is anything to read,
     // which is portable in a way that MSG_DONTWAIT alone is not.
-    static void drain_socket(int cfd) {
+    static void drain_socket(int cfd, int max_ms) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(max_ms);
         char scratch[4096];
         std::size_t drained = 0;
         while (drained < kMaxDrainBytes) {
+            if (std::chrono::steady_clock::now() > deadline) break;
 #ifdef _WIN32
             fd_set rdf;
             FD_ZERO(&rdf);
@@ -872,15 +899,29 @@ private:
     }
 
     // Write the whole buffer, retrying on partial writes and EINTR.
-    // Returns false when the response could not be delivered (the peer
-    // stopped reading or the connection broke); the caller then simply
+    //
+    // The deadline bounds the whole write, not just one call: a peer that
+    // reads slowly but keeps making progress would otherwise keep this
+    // worker busy for the whole transfer and wedge the server. Returns
+    // false when the response could not be delivered; the caller then
     // closes the connection instead of pinning the worker.
-    static bool send_all(int cfd, const char* data, std::size_t len) {
+    bool send_all(int cfd, const char* data, std::size_t len,
+                  std::chrono::steady_clock::time_point started,
+                  int deadline_ms) {
         std::size_t sent = 0;
         while (sent < len) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - started)
+                                     .count();
+            if (elapsed > deadline_ms) return false;
             ssize_t n = ::send(cfd, data + sent, len - sent, ZYNTA_SEND_FLAGS);
             if (n < 0) {
                 if (ZYNTA_SOCK_ERR == ZYNTA_SOCK_EINTR) continue;
+                if (sock_timed_out()) {
+                    // The peer is not reading fast enough. Keep waiting
+                    // for it until the deadline is reached.
+                    continue;
+                }
                 return false;
             }
             if (n == 0) return false;
@@ -895,12 +936,14 @@ private:
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                                  std::chrono::steady_clock::now() - started)
                                  .count();
-        return elapsed > deadline_ms_;
+        return elapsed > deadline_ms_.load();
     }
 
-    int recv_timeout_ms_ = kRecvTimeoutMs;
-    int send_timeout_ms_ = kSendTimeoutMs;
-    int deadline_ms_ = kRequestDeadlineMs;
+    // The timeouts are read by the worker threads, so they are atomic:
+    // set_timeouts() may be called while the server is already running.
+    std::atomic<int> recv_timeout_ms_{kRecvTimeoutMs};
+    std::atomic<int> send_timeout_ms_{kSendTimeoutMs};
+    std::atomic<int> deadline_ms_{kRequestDeadlineMs};
     std::atomic<int> bound_port_{0};
     std::atomic<bool> stop_{false};
     Router router_;
