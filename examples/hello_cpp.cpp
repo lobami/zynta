@@ -19,16 +19,16 @@ int main(int argc, char** argv) {
             {"hello", zynta::Value::make_string("zynta")},
             {"version", zynta::Value::make_string("0.1.0")},
         });
-        return zynta::Response::json(200, "OK", v);
+        return zynta::Response::json(200, v);
     });
     s.router().add("GET", "/health", [](const zynta::Request&) {
         zynta::ValuePtr v = zynta::Value::make_dict({
             {"status", zynta::Value::make_string("ok")},
         });
-        return zynta::Response::json(200, "OK", v);
+        return zynta::Response::json(200, v);
     });
     s.router().add("POST", "/echo", [](const zynta::Request& req) {
-        return zynta::Response::json(200, "OK", req.json_body ? req.json_body : zynta::Value::make_null());
+        return zynta::Response::json(200, req.json_body ? req.json_body : zynta::Value::make_null());
     });
     try {
         s.run(host, port);

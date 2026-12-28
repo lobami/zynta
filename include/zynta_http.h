@@ -195,6 +195,26 @@ inline const char* http_reason_phrase(int status) {
         case 503: return "Service Unavailable";
         case 504: return "Gateway Timeout";
         case 505: return "HTTP Version Not Supported";
+        case 100: return "Continue";
+        case 101: return "Switching Protocols";
+        case 203: return "Non-Authoritative Information";
+        case 205: return "Reset Content";
+        case 300: return "Multiple Choices";
+        case 402: return "Payment Required";
+        case 406: return "Not Acceptable";
+        case 407: return "Proxy Authentication Required";
+        case 410: return "Gone";
+        case 412: return "Precondition Failed";
+        case 416: return "Range Not Satisfiable";
+        case 417: return "Expectation Failed";
+        case 418: return "I'm a teapot";
+        case 421: return "Misdirected Request";
+        case 423: return "Locked";
+        case 424: return "Failed Dependency";
+        case 426: return "Upgrade Required";
+        case 428: return "Precondition Required";
+        case 451: return "Unavailable For Legal Reasons";
+        case 507: return "Insufficient Storage";
         default:  return "Unknown";
     }
 }
@@ -281,6 +301,25 @@ struct Response {
         r.body = json_stringify(v, JsonStyle::Compact);
         return r;
     }
+
+    // Convenience: JSON response whose reason phrase is the one that goes
+    // with the status code (RFC 9110 §15.1).
+    //
+    // The three-argument overload above takes the reason phrase as a
+    // string, which means the caller has to keep it in step with the
+    // status code. A mismatch is not a cosmetic problem: a 404 answered
+    // with "Created" tells the client that the request succeeded, and
+    // clients (and humans reading a log) read the reason phrase as the
+    // server's own description of what happened. This overload derives
+    // the phrase from the code so the two cannot drift apart.
+    static Response json(int code, const ValuePtr& v) {
+        Response r;
+        r.status = code;
+        r.reason = http_reason_phrase(code);
+        r.headers["Content-Type"] = "application/json";
+        r.body = json_stringify(v, JsonStyle::Compact);
+        return r;
+    }
 };
 
 // Handler signature: take a Request, return a Response. Handlers run on
@@ -353,6 +392,30 @@ public:
                 res = r.handler(req);
                 return true;
             }
+        }
+        // The path exists, but not for this method. RFC 9110 §15.5.6
+        // asks for 405 with an Allow header that lists the methods the
+        // target does support: answering 404 hides the resource from a
+        // client that only got the verb wrong (a POST to a read-only
+        // collection is the usual case).
+        std::vector<std::string> allowed;
+        for (const auto& r : routes_) {
+            if (r.path != req.path) continue;
+            if (std::find(allowed.begin(), allowed.end(), r.method) == allowed.end()) {
+                allowed.push_back(r.method);
+            }
+        }
+        if (!allowed.empty()) {
+            std::string allow;
+            for (std::size_t i = 0; i < allowed.size(); ++i) {
+                if (i) allow += ", ";
+                allow += allowed[i];
+            }
+            res = Response{405, http_reason_phrase(405), {},
+                           "{\"error\": \"method not allowed\"}"};
+            res.headers["Content-Type"] = "application/json";
+            res.headers["Allow"] = allow;
+            return false;
         }
         res = Response{404, "Not Found", {}, "{\"error\": \"not found\"}"};
         res.headers["Content-Type"] = "application/json";
@@ -854,6 +917,27 @@ private:
         // Dispatch
         Response res;
         router_.dispatch(req, res);
+
+        // A status code outside the range RFC 9110 §15 defines cannot be
+        // put on the wire: "HTTP/1.1 0 Unknown" or "HTTP/1.1 999 Unknown"
+        // is not a status line any client can parse, and the client would
+        // see a broken response instead of the error the handler meant to
+        // report. Such a code is a bug in the handler, so the server
+        // answers 500 and says what was wrong.
+        if (res.status < 100 || res.status > 599) {
+            Response bad;
+            bad.status = 500;
+            bad.reason = http_reason_phrase(500);
+            bad.headers["Content-Type"] = "application/json";
+            bad.body = json_stringify(
+                Value::make_dict({
+                    {"error", Value::make_string(
+                        "handler returned an invalid HTTP status code: " +
+                        std::to_string(res.status))},
+                }),
+                JsonStyle::Compact);
+            res = bad;
+        }
 
         // Serialize response
         std::ostringstream out;
