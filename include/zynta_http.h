@@ -17,7 +17,10 @@
 // runs on a worker; the handler returns a Response which we serialize and
 // write back on the same worker thread.
 
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -37,33 +40,183 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#ifndef POLLRDNORM
+#define POLLRDNORM 0x0100
+#endif
 typedef int socklen_t;
 #define ZYNTA_CLOSESOCK closesocket
+#define ZYNTA_SOCK_ERR WSAGetLastError()
+#define ZYNTA_SOCK_EINTR WSAEINTR
+#define ZYNTA_SOCK_EAGAIN WSAEWOULDBLOCK
+#define ZYNTA_SEND_FLAGS 0
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #define ZYNTA_CLOSESOCK close
+#define ZYNTA_SOCK_ERR errno
+#define ZYNTA_SOCK_EINTR EINTR
+#define ZYNTA_SOCK_EAGAIN EAGAIN
+// Never let a write to a peer that already went away raise SIGPIPE and
+// kill the whole server process.
+#ifdef MSG_NOSIGNAL
+#define ZYNTA_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define ZYNTA_SEND_FLAGS 0
+#endif
 #endif
 
 namespace zynta {
 
 // ---- HTTP value types -----------------------------------------------------
 
+// Lowercase an ASCII string. Deliberately not std::tolower, which honours
+// the active C locale: header field names are ASCII tokens (RFC 9110
+// §5.6.2) and must not change with the process locale.
+inline std::string ascii_lower(const std::string& s) {
+    std::string out(s);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    }
+    return out;
+}
+
+// HTTP field names are case-insensitive (RFC 9110 §5.1): "Content-Length"
+// and "content-length" name the very same field. A std::map with the
+// default comparator treats them as two different keys, so a client that
+// lowercases its headers (HTTP/2 clients must; proxies and libraries
+// commonly do) would have its request body silently dropped and its JSON
+// body never parsed. We use a case-insensitive comparator instead, so a
+// lookup finds the field whatever spelling the peer used.
+struct CaseInsensitiveLess {
+    bool operator()(const std::string& a, const std::string& b) const {
+        return std::lexicographical_compare(
+            a.begin(), a.end(), b.begin(), b.end(),
+            [](char x, char y) {
+                const char fx = (x >= 'A' && x <= 'Z') ? char(x - 'A' + 'a') : x;
+                const char fy = (y >= 'A' && y <= 'Z') ? char(y - 'A' + 'a') : y;
+                return fx < fy;
+            });
+    }
+};
+
+// Header field map. The key keeps the spelling the peer used (the first
+// spelling wins), but lookups ignore case.
+using HeaderMap = std::map<std::string, std::string, CaseInsensitiveLess>;
+
+// Limits. A request whose head or body is bigger than this is rejected
+// instead of being buffered in memory.
+constexpr std::size_t kMaxHeadBytes = 64 * 1024;
+constexpr std::size_t kMaxBodyBytes = 10 * 1024 * 1024;
+
+// How long a single request may stall before the connection is dropped.
+constexpr int kRecvTimeoutMs = 15000;
+
+// The reason phrase that goes with a status code (RFC 9110 §15.1). Only
+// the codes this server can actually emit are listed.
+inline const char* http_reason_phrase(int status) {
+    switch (status) {
+        case 200: return "OK";
+        case 201: return "Created";
+        case 202: return "Accepted";
+        case 204: return "No Content";
+        case 206: return "Partial Content";
+        case 301: return "Moved Permanently";
+        case 302: return "Found";
+        case 303: return "See Other";
+        case 304: return "Not Modified";
+        case 307: return "Temporary Redirect";
+        case 308: return "Permanent Redirect";
+        case 400: return "Bad Request";
+        case 401: return "Unauthorized";
+        case 403: return "Forbidden";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 408: return "Request Timeout";
+        case 409: return "Conflict";
+        case 411: return "Length Required";
+        case 413: return "Content Too Large";
+        case 414: return "URI Too Long";
+        case 415: return "Unsupported Media Type";
+        case 422: return "Unprocessable Content";
+        case 429: return "Too Many Requests";
+        case 431: return "Request Header Fields Too Large";
+        case 500: return "Internal Server Error";
+        case 501: return "Not Implemented";
+        case 502: return "Bad Gateway";
+        case 503: return "Service Unavailable";
+        case 504: return "Gateway Timeout";
+        default:  return "Unknown";
+    }
+}
+
+// The media type of a Content-Type value, lowercased and stripped of its
+// parameters (RFC 9110 §8.3): "Application/JSON; charset=utf-8" gives
+// "application/json". Media types are case-insensitive.
+inline std::string http_media_type(const std::string& content_type) {
+    const std::size_t semi = content_type.find(';');
+    std::string type = content_type.substr(0, semi);
+    const std::size_t b = type.find_first_not_of(" \t");
+    if (b == std::string::npos) return "";
+    const std::size_t e = type.find_last_not_of(" \t");
+    type = type.substr(b, e - b + 1);
+    return ascii_lower(type);
+}
+
+// Trim the optional whitespace (OWS) around a field value (RFC 9110 §5.5).
+inline std::string trim_ows(const std::string& s) {
+    std::size_t b = s.find_first_not_of(" \t");
+    if (b == std::string::npos) return "";
+    std::size_t e = s.find_last_not_of(" \t");
+    return s.substr(b, e - b + 1);
+}
+
+// A field name is a token (RFC 9110 §5.6.2): only the characters below
+// may appear, and a token must not be empty.
+inline bool is_token(const std::string& s) {
+    if (s.empty()) return false;
+    for (char c : s) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') ||
+                        std::strchr("!#$%&'*+-.^_`|~", c) != nullptr;
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// A Content-Length value must be 1*DIGIT (RFC 9110 §8.6): no sign, no
+// whitespace, no other characters. Returns false for anything else.
+inline bool parse_content_length(const std::string& text, std::uint64_t& out) {
+    if (text.empty()) return false;
+    std::uint64_t value = 0;
+    for (char c : text) {
+        if (c < '0' || c > '9') return false;
+        const std::uint64_t digit = std::uint64_t(c - '0');
+        if (value > (UINT64_MAX - digit) / 10) return false;  // overflow
+        value = value * 10 + digit;
+    }
+    out = value;
+    return true;
+}
+
 struct Request {
     std::string method;     // "GET", "POST", ...
     std::string path;       // "/users/42"
     std::string query;      // raw query string after '?'
-    std::map<std::string, std::string> headers;
+    HeaderMap headers;      // field names are matched case-insensitively
     std::string body;
     ValuePtr json_body;     // parsed if Content-Type is application/json
 };
 
 struct Response {
     int status = 200;
-    std::string reason = "OK";
-    std::map<std::string, std::string> headers;
+    // Empty means "derive the reason phrase from the status code"; the
+    // serializer fills it in from http_reason_phrase().
+    std::string reason;
+    HeaderMap headers;
     std::string body;
 
     // Convenience: JSON response (sets Content-Type and serializes the value).
@@ -168,11 +321,11 @@ public:
     // Bind to host:port and serve until stop() is called. Blocks the
     // current thread. Throws std::runtime_error on bind/listen failure.
     void run(const std::string& host, int port) {
-        listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (listen_fd_ < 0) throw std::runtime_error("socket() failed");
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) throw std::runtime_error("socket() failed");
 
         int yes = 1;
-        ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
 
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
@@ -182,67 +335,186 @@ public:
         } else {
             ::inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
         }
-        if (::bind(listen_fd_, (sockaddr*)&addr, sizeof(addr)) < 0) {
-            ZYNTA_CLOSESOCK(listen_fd_);
+        if (::bind(fd, (sockaddr*)&addr, sizeof(addr)) < 0) {
+            ZYNTA_CLOSESOCK(fd);
             throw std::runtime_error("bind() failed on " + host + ":" +
                                      std::to_string(port));
         }
-        if (::listen(listen_fd_, 64) < 0) {
-            ZYNTA_CLOSESOCK(listen_fd_);
+        if (::listen(fd, 64) < 0) {
+            ZYNTA_CLOSESOCK(fd);
             throw std::runtime_error("listen() failed");
         }
+        // Report the port the OS actually assigned (relevant when the
+        // caller asked for port 0).
+        sockaddr_in bound{};
+        socklen_t bound_len = sizeof(bound);
+        if (::getsockname(fd, (sockaddr*)&bound, &bound_len) == 0) {
+            bound_port_.store(ntohs(bound.sin_port), std::memory_order_release);
+        } else {
+            bound_port_.store(port, std::memory_order_release);
+        }
         std::printf("zynta: serving on http://%s:%d\n",
-                    host.empty() ? "0.0.0.0" : host.c_str(), port);
+                    host.empty() ? "0.0.0.0" : host.c_str(),
+                    bound_port_.load(std::memory_order_acquire));
         std::fflush(stdout);
 
         while (!stop_.load(std::memory_order_acquire)) {
+            // Poll the listening socket instead of blocking in accept() so
+            // that stop() is noticed promptly.
+#ifdef _WIN32
+            WSAPOLLFD pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLRDNORM;
+            const int ready = ::WSAPoll(&pfd, 1, 200);
+#else
+            struct pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            const int ready = ::poll(&pfd, 1, 200);
+#endif
+            if (ready < 0) {
+                if (ZYNTA_SOCK_ERR == ZYNTA_SOCK_EINTR) continue;
+                break;
+            }
+            if (ready == 0) continue;
             sockaddr_in cli{};
             socklen_t clilen = sizeof(cli);
-            int cfd = ::accept(listen_fd_, (sockaddr*)&cli, &clilen);
+            int cfd = ::accept(fd, (sockaddr*)&cli, &clilen);
             if (cfd < 0) {
                 if (stop_.load(std::memory_order_acquire)) break;
+                if (ZYNTA_SOCK_ERR == ZYNTA_SOCK_EINTR) continue;
                 continue;
             }
             pool_.submit([this, cfd]{ handle_client(cfd); });
         }
-        ZYNTA_CLOSESOCK(listen_fd_);
+        ZYNTA_CLOSESOCK(fd);
     }
 
-    void stop() { stop_.store(true, std::memory_order_release); }
+    void stop() {
+        // The accept loop polls the listening socket, so it notices the
+        // flag within a fraction of a second.
+        stop_.store(true, std::memory_order_release);
+    }
+
+    // The port the server is actually listening on. Useful when run() was
+    // called with port 0, which asks the OS for a free ephemeral port.
+    int bound_port() const { return bound_port_.load(std::memory_order_acquire); }
 
 private:
     // Read until "\r\n\r\n" then the Content-Length body. Single-shot
     // requests; we don't do chunked or HTTP keep-alive pipelining.
+    //
+    // The framing follows RFC 9112 §6: the request head is delimited by
+    // CRLFCRLF and the body is delimited by Content-Length (or chunked
+    // transfer coding, which this server does not implement). Anything
+    // that does not fit that grammar is answered with an error status
+    // instead of being silently reinterpreted.
     void handle_client(int cfd) {
-        std::string raw;
-        char buf[4096];
-        // Read headers
-        while (raw.find("\r\n\r\n") == std::string::npos) {
-            ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
-            if (n <= 0) { ZYNTA_CLOSESOCK(cfd); return; }
-            raw.append(buf, n);
-        }
-        auto hdr_end = raw.find("\r\n\r\n");
-        std::string headers = raw.substr(0, hdr_end);
-        std::string body = raw.substr(hdr_end + 4);
+        configure_socket(cfd);
 
-        // Parse request line: METHOD SP PATH SP HTTP/1.1
+        std::string raw;
+        char buf[8192];
+        std::size_t head_end = std::string::npos;
+        // Read the head, bounded so a client cannot make us buffer
+        // without limit.
+        while (true) {
+            head_end = raw.find("\r\n\r\n");
+            if (head_end != std::string::npos) break;
+            if (raw.size() > kMaxHeadBytes) {
+                fail(cfd, 431, "request head too large");
+                return;
+            }
+            ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+            if (n < 0) {
+                if (ZYNTA_SOCK_ERR == ZYNTA_SOCK_EINTR) continue;
+                if (ZYNTA_SOCK_ERR == ZYNTA_SOCK_EAGAIN) {
+                    fail(cfd, 408, "request head timeout");
+                    return;
+                }
+                ZYNTA_CLOSESOCK(cfd);
+                return;
+            }
+            if (n == 0) {
+                // The peer closed the connection before sending a
+                // complete request head. There is nobody left to answer.
+                ZYNTA_CLOSESOCK(cfd);
+                return;
+            }
+            raw.append(buf, static_cast<std::size_t>(n));
+        }
+        if (head_end > kMaxHeadBytes) {
+            fail(cfd, 431, "request head too large");
+            return;
+        }
+        std::string headers = raw.substr(0, head_end);
+        std::string body = raw.substr(head_end + 4);
+
+        // Parse request line: METHOD SP REQUEST-TARGET SP HTTP-VERSION
         Request req;
         std::istringstream hs(headers);
         std::string version;
-        hs >> req.method >> req.path >> version;
+        if (!(hs >> req.method >> req.path >> version)) {
+            fail(cfd, 400, "malformed request line");
+            return;
+        }
+        if (!is_token(req.method) || req.path.empty()) {
+            fail(cfd, 400, "malformed request line");
+            return;
+        }
+        if (version.compare(0, 5, "HTTP/") != 0) {
+            fail(cfd, 400, "malformed HTTP version");
+            return;
+        }
 
-        // Headers
+        // Header fields. Field names are matched case-insensitively
+        // (RFC 9110 §5.1), so req.headers is a case-insensitive map.
         std::string line;
         std::getline(hs, line);  // consume remainder of request line
+        std::size_t content_length_fields = 0;
+        std::string content_length_value;
+        std::size_t host_fields = 0;
+        bool has_transfer_encoding = false;
         while (std::getline(hs, line)) {
-            if (line.back() == '\r') line.pop_back();
+            if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty()) break;
+            // Obsolete line folding (RFC 9112 §5.2) is not supported.
+            if (line[0] == ' ' || line[0] == '\t') {
+                fail(cfd, 400, "obsolete header line folding");
+                return;
+            }
             auto colon = line.find(':');
-            if (colon == std::string::npos) continue;
+            if (colon == std::string::npos) {
+                fail(cfd, 400, "malformed header field");
+                return;
+            }
             std::string k = line.substr(0, colon);
-            std::string v = line.substr(colon + 1);
-            while (!v.empty() && v.front() == ' ') v.erase(v.begin());
+            std::string v = trim_ows(line.substr(colon + 1));
+            if (!is_token(k)) {
+                fail(cfd, 400, "malformed header field name");
+                return;
+            }
+            // The header map is case-insensitive, so a field sent twice
+            // under different spellings collapses into one entry. The
+            // counters below therefore have to be tracked while parsing,
+            // not by looking at the map afterwards.
+            const std::string lk = ascii_lower(k);
+            if (lk == "content-length") {
+                // A repeated Content-Length is invalid regardless of
+                // whether the values agree (RFC 9112 §6.3), and a
+                // disagreement is a request smuggling vector.
+                if (content_length_fields > 0) {
+                    fail(cfd, 400, v == content_length_value
+                                       ? "duplicate Content-Length headers"
+                                       : "conflicting Content-Length headers");
+                    return;
+                }
+                content_length_fields++;
+                content_length_value = v;
+            } else if (lk == "host") {
+                host_fields++;
+            } else if (lk == "transfer-encoding") {
+                has_transfer_encoding = true;
+            }
             req.headers[k] = v;
         }
 
@@ -253,26 +525,90 @@ private:
             req.path = req.path.substr(0, q);
         }
 
-        // Read body if Content-Length
-        auto it = req.headers.find("Content-Length");
-        if (it != req.headers.end()) {
-            std::size_t want = (std::size_t)std::stoul(it->second);
+        // A HTTP/1.1 request must carry exactly one Host field
+        // (RFC 9112 §3.2).
+        if (version == "HTTP/1.1") {
+            if (host_fields != 1) {
+                fail(cfd, 400, "missing or duplicate Host header");
+                return;
+            }
+        }
+
+        // Body framing (RFC 9112 §6.1 / §6.3).
+        if (has_transfer_encoding) {
+            // A request with both Transfer-Encoding and Content-Length is
+            // a smuggling attempt and must be rejected (RFC 9112 §6.1).
+            if (content_length_fields > 0) {
+                fail(cfd, 400, "Transfer-Encoding with Content-Length");
+                return;
+            }
+            // Chunked transfer coding is not implemented yet.
+            fail(cfd, 501, "Transfer-Encoding is not supported");
+            return;
+        }
+
+        std::uint64_t want = 0;
+        if (content_length_fields > 0) {
+            if (!parse_content_length(content_length_value, want)) {
+                fail(cfd, 400, "invalid Content-Length");
+                return;
+            }
+            if (want > kMaxBodyBytes) {
+                fail(cfd, 413, "request body too large");
+                return;
+            }
+            // A client that announced a body and waits for permission to
+            // send it needs an interim response (RFC 9110 §10.1.1).
+            auto expect = req.headers.find("Expect");
+            if (expect != req.headers.end() &&
+                ascii_lower(trim_ows(expect->second)) == "100-continue") {
+                static const char kContinue[] = "HTTP/1.1 100 Continue\r\n\r\n";
+                send_all(cfd, kContinue, sizeof(kContinue) - 1);
+            }
             while (body.size() < want) {
                 ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
-                if (n <= 0) break;
-                body.append(buf, n);
+                if (n < 0) {
+                    if (ZYNTA_SOCK_ERR == ZYNTA_SOCK_EINTR) continue;
+                    if (ZYNTA_SOCK_ERR == ZYNTA_SOCK_EAGAIN) {
+                        fail(cfd, 408, "request body timeout");
+                        return;
+                    }
+                    ZYNTA_CLOSESOCK(cfd);
+                    return;
+                }
+                if (n == 0) {
+                    // The peer went away before sending the whole body:
+                    // the request is truncated and cannot be served.
+                    fail(cfd, 400, "request body truncated");
+                    return;
+                }
+                body.append(buf, static_cast<std::size_t>(n));
             }
-            body.resize(want);
+            // Bytes past the declared body belong to no message; this
+            // server does not pipeline, so they are dropped.
+            body.resize(static_cast<std::size_t>(want));
+        } else if (!body.empty()) {
+            // Without Content-Length or Transfer-Encoding the request has
+            // no body (RFC 9112 §6.3), so trailing bytes are a framing
+            // error rather than an (unbounded) body.
+            fail(cfd, 400, "unexpected bytes after request head");
+            return;
         }
         req.body = std::move(body);
 
-        // Parse JSON if applicable
+        // Parse JSON if applicable. The media type is compared
+        // case-insensitively and without its parameters, so both
+        // "application/json" and "Application/JSON; charset=utf-8" work.
         auto ct = req.headers.find("Content-Type");
-        if (ct != req.headers.end() &&
-            ct->second.find("application/json") != std::string::npos &&
-            !req.body.empty()) {
-            try { req.json_body = json_parse(req.body); }
-            catch (...) { req.json_body = Value::make_null(); }
+        if (ct != req.headers.end() && !req.body.empty()) {
+            const std::string media = http_media_type(ct->second);
+            const bool is_json = media == "application/json" ||
+                                 (media.size() > 5 &&
+                                  media.compare(media.size() - 5, 5, "+json") == 0);
+            if (is_json) {
+                try { req.json_body = json_parse(req.body); }
+                catch (...) { req.json_body = Value::make_null(); }
+            }
         }
 
         // Dispatch
@@ -281,7 +617,9 @@ private:
 
         // Serialize response
         std::ostringstream out;
-        out << "HTTP/1.1 " << res.status << " " << res.reason << "\r\n";
+        out << "HTTP/1.1 " << res.status << " "
+            << (res.reason.empty() ? http_reason_phrase(res.status) : res.reason)
+            << "\r\n";
         if (res.headers.find("Content-Length") == res.headers.end()) {
             out << "Content-Length: " << res.body.size() << "\r\n";
         }
@@ -293,11 +631,107 @@ private:
         }
         out << "\r\n" << res.body;
         std::string raw_out = out.str();
-        ::send(cfd, raw_out.data(), raw_out.size(), 0);
+        send_all(cfd, raw_out.data(), raw_out.size());
+        // Bytes the peer sent past the end of this message (this server
+        // does not pipeline) would still be queued. Closing with unread
+        // data pending makes the kernel send an RST, which would discard
+        // the response we just wrote, so drain first.
+        drain_socket(cfd);
         ZYNTA_CLOSESOCK(cfd);
     }
 
-    int listen_fd_ = -1;
+    // Send a short error response and close the connection. Used for
+    // every request that does not fit the framing grammar.
+    void fail(int cfd, int status, const std::string& detail) {
+        Response res;
+        res.status = status;
+        res.reason = http_reason_phrase(status);
+        res.headers["Content-Type"] = "application/json";
+        res.body = json_stringify(
+            Value::make_dict({{"error", Value::make_string(detail)}}),
+            JsonStyle::Compact);
+        std::ostringstream out;
+        out << "HTTP/1.1 " << res.status << " " << res.reason << "\r\n";
+        out << "Content-Type: " << res.headers["Content-Type"] << "\r\n";
+        out << "Content-Length: " << res.body.size() << "\r\n";
+        out << "Connection: close\r\n";
+        out << "\r\n" << res.body;
+        std::string raw_out = out.str();
+        send_all(cfd, raw_out.data(), raw_out.size());
+        // The peer may still have unsent request bytes queued (that is
+        // exactly the case for a rejected request). Closing with unread
+        // data pending makes the kernel send an RST, which would discard
+        // the response we just wrote, so drain first.
+        drain_socket(cfd);
+        ZYNTA_CLOSESOCK(cfd);
+    }
+
+    // Give the connection a receive deadline so a client that stalls
+    // mid-request cannot pin a worker thread forever.
+    void configure_socket(int cfd) {
+#ifdef _WIN32
+        DWORD tv = kRecvTimeoutMs;
+        ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO,
+                     reinterpret_cast<const char*>(&tv), sizeof(tv));
+#else
+        struct timeval tv;
+        tv.tv_sec = kRecvTimeoutMs / 1000;
+        tv.tv_usec = (kRecvTimeoutMs % 1000) * 1000;
+        ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#ifndef MSG_NOSIGNAL
+        // macOS/BSD have no MSG_NOSIGNAL; the equivalent is a socket
+        // option that suppresses SIGPIPE for this connection.
+        int one = 1;
+        ::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+#endif
+    }
+
+    // Read and discard whatever the peer still has queued. A socket
+    // closed while unread data is pending makes the kernel send an RST,
+    // which would throw away the response we just wrote. Draining first
+    // keeps the response deliverable.
+    //
+    // The drain must not block: the peer may have nothing more to send.
+    // A zero-timeout select() says whether there is anything to read,
+    // which is portable in a way that MSG_DONTWAIT alone is not.
+    static void drain_socket(int cfd) {
+        char scratch[4096];
+        for (int i = 0; i < 64; ++i) {
+#ifdef _WIN32
+            fd_set rdf;
+            FD_ZERO(&rdf);
+            FD_SET(cfd, &rdf);
+            struct timeval tv;
+            tv.tv_sec = 0;
+            tv.tv_usec = 0;
+            if (::select(cfd + 1, &rdf, nullptr, nullptr, &tv) <= 0) break;
+#else
+            struct pollfd pfd{};
+            pfd.fd = cfd;
+            pfd.events = POLLIN;
+            if (::poll(&pfd, 1, 0) <= 0) break;
+#endif
+            const ssize_t n = ::recv(cfd, scratch, sizeof(scratch), 0);
+            if (n <= 0) break;
+        }
+    }
+
+    // Write the whole buffer, retrying on partial writes and EINTR.
+    static void send_all(int cfd, const char* data, std::size_t len) {
+        std::size_t sent = 0;
+        while (sent < len) {
+            ssize_t n = ::send(cfd, data + sent, len - sent, ZYNTA_SEND_FLAGS);
+            if (n < 0) {
+                if (ZYNTA_SOCK_ERR == ZYNTA_SOCK_EINTR) continue;
+                return;
+            }
+            if (n == 0) return;
+            sent += static_cast<std::size_t>(n);
+        }
+    }
+
+    std::atomic<int> bound_port_{0};
     std::atomic<bool> stop_{false};
     Router router_;
     WorkerPool pool_;

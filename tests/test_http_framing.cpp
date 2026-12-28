@@ -1,0 +1,350 @@
+// =============================================================================
+// zynta — HTTP request framing regression tests
+// =============================================================================
+// These exercise the *wire format* of the server, not its handlers: the
+// defects they guard against are all in how the server reads a request off
+// the socket. That is why this test talks raw TCP instead of using an HTTP
+// client library — a client library would normalise the very things that
+// used to break (header case, a malformed Content-Length, a truncated body).
+//
+// Covered:
+//   * field names are matched case-insensitively (RFC 9110 §5.1)
+//   * a malformed Content-Length is answered with 400, not a dropped
+//     connection (RFC 9112 §6.3)
+//   * a Content-Length larger than the body actually sent is answered with
+//     400 instead of being silently padded (RFC 9112 §6.3)
+//   * a Transfer-Encoding request is answered with 501 (RFC 9112 §6.1)
+//   * conflicting duplicate Content-Length headers are answered with 400
+//   * an HTTP/1.1 request without a Host header is answered with 400
+//   * a request head larger than the limit is answered with 431
+//   * a body larger than the limit is answered with 413
+// =============================================================================
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <thread>
+
+#include "zynta_http.h"
+
+namespace {
+
+// A tiny raw-socket HTTP client: it writes the exact bytes it is given
+// and reads whatever comes back.
+class RawClient {
+public:
+    explicit RawClient(int port) {
+        fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(fd_ >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(port));
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1");
+        assert(::connect(fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    }
+
+    ~RawClient() {
+        if (fd_ >= 0) ::close(fd_);
+    }
+
+    RawClient(const RawClient&) = delete;
+    RawClient& operator=(const RawClient&) = delete;
+
+    void send_raw(const std::string& bytes) {
+        std::size_t sent = 0;
+        while (sent < bytes.size()) {
+            ssize_t n = ::send(fd_, bytes.data() + sent, bytes.size() - sent, 0);
+            assert(n > 0);
+            sent += static_cast<std::size_t>(n);
+        }
+    }
+
+    // Read until the peer closes the connection. The server always closes
+    // after a single response, so this terminates.
+    std::string read_all() {
+        std::string out;
+        char buf[4096];
+        for (;;) {
+            ssize_t n = ::recv(fd_, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            out.append(buf, static_cast<std::size_t>(n));
+        }
+        return out;
+    }
+
+    // Half-close the connection so the server sees EOF after the bytes
+    // we sent, instead of waiting for a body that never arrives.
+    void shutdown_write() { ::shutdown(fd_, SHUT_WR); }
+
+    // Send the request and return the full response.
+    std::string request(const std::string& bytes) {
+        send_raw(bytes);
+        return read_all();
+    }
+
+private:
+    int fd_ = -1;
+};
+
+// The status code of a response, or 0 when there is no status line.
+int status_of(const std::string& response) {
+    if (response.compare(0, 5, "HTTP/") != 0) return 0;
+    std::size_t sp = response.find(' ');
+    if (sp == std::string::npos) return 0;
+    return std::atoi(response.c_str() + sp + 1);
+}
+
+// The body of a response: everything after the blank line.
+std::string body_of(const std::string& response) {
+    std::size_t sep = response.find("\r\n\r\n");
+    if (sep == std::string::npos) return "";
+    return response.substr(sep + 4);
+}
+
+// Start the server on an ephemeral port and wait until it is listening.
+class TestServer {
+public:
+    TestServer() {
+        server_ = std::make_shared<zynta::Server>();
+        // A handler that echoes back whatever JSON body it was given, so
+        // the tests can tell "the body was parsed" from "the body was
+        // dropped".
+        server_->router().add("POST", "/echo", [](const zynta::Request& req) {
+            if (req.json_body) return zynta::Response::json(200, "OK", req.json_body);
+            return zynta::Response::json(200, "OK", zynta::Value::make_null());
+        });
+        server_->router().add("GET", "/health", [](const zynta::Request&) {
+            return zynta::Response::json(200, "OK", zynta::Value::make_string("ok"));
+        });
+
+        // The server keeps running until stop() is called, so the
+        // thread must hold its own reference to it.
+        std::shared_ptr<zynta::Server> srv = server_;
+        thread_ = std::thread([srv] {
+            srv->run("127.0.0.1", 0);
+        });
+
+        // Wait for the server to publish the port it was given.
+        for (int i = 0; i < 200 && port() == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        assert(port() != 0);
+    }
+
+    ~TestServer() {
+        server_->stop();
+        // The server thread is blocked in accept(); closing the socket from
+        // another thread is not possible here, so detach and let the
+        // process exit clean it up.
+        thread_.detach();
+    }
+
+    int port() const { return server_->bound_port(); }
+
+private:
+    std::shared_ptr<zynta::Server> server_;
+    std::thread thread_;
+};
+
+void test_lowercase_header_names_are_honoured() {
+    TestServer srv;
+    RawClient c(srv.port());
+    const std::string body = "{\"name\":\"bob\"}";
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "host: 127.0.0.1\r\n";
+    req += "content-type: application/json\r\n";
+    req += "content-length: " + std::to_string(body.size()) + "\r\n";
+    req += "\r\n";
+    req += body;
+
+    const std::string res = c.request(req);
+    assert(status_of(res) == 200);
+    // Before the fix the lowercase header names were not recognised, so the
+    // body was never read and never parsed: the handler saw no JSON.
+    assert(body_of(res) == body);
+}
+
+void test_uppercase_header_names_are_honoured() {
+    TestServer srv;
+    RawClient c(srv.port());
+    const std::string body = "{\"name\":\"bob\"}";
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "HOST: 127.0.0.1\r\n";
+    req += "CONTENT-TYPE: application/json\r\n";
+    req += "CONTENT-LENGTH: " + std::to_string(body.size()) + "\r\n";
+    req += "\r\n";
+    req += body;
+
+    const std::string res = c.request(req);
+    assert(status_of(res) == 200);
+    assert(body_of(res) == body);
+}
+
+void test_content_type_with_parameters_is_json() {
+    TestServer srv;
+    RawClient c(srv.port());
+    const std::string body = "{\"name\":\"bob\"}";
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Content-Type: Application/JSON; charset=utf-8\r\n";
+    req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    req += "\r\n";
+    req += body;
+
+    const std::string res = c.request(req);
+    assert(status_of(res) == 200);
+    assert(body_of(res) == body);
+}
+
+void test_malformed_content_length_is_rejected() {
+    TestServer srv;
+    RawClient c(srv.port());
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Content-Type: application/json\r\n";
+    req += "Content-Length: abc\r\n";
+    req += "\r\n";
+
+    const std::string res = c.request(req);
+    // Before the fix std::stoul threw, the worker swallowed the exception
+    // and the client got an empty reply with the connection dropped.
+    assert(status_of(res) == 400);
+    assert(!res.empty());
+}
+
+void test_negative_content_length_is_rejected() {
+    TestServer srv;
+    RawClient c(srv.port());
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Content-Length: -5\r\n";
+    req += "\r\n";
+
+    const std::string res = c.request(req);
+    assert(status_of(res) == 400);
+}
+
+void test_truncated_body_is_rejected() {
+    TestServer srv;
+    RawClient c(srv.port());
+    const std::string body = "{\"name\":\"bob\"}";
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Content-Type: application/json\r\n";
+    req += "Content-Length: " + std::to_string(body.size() + 100) + "\r\n";
+    req += "\r\n";
+    req += body;
+    c.send_raw(req);
+    // Close the write side so the server sees EOF instead of waiting
+    // for the rest of the announced body.
+    c.shutdown_write();
+
+    const std::string res = c.read_all();
+    // Before the fix the body was padded with NUL bytes up to the declared
+    // length, the JSON parse failed, and the handler answered "null".
+    assert(status_of(res) == 400);
+}
+
+void test_conflicting_content_length_is_rejected() {
+    TestServer srv;
+    RawClient c(srv.port());
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Content-Length: 5\r\n";
+    req += "Content-Length: 6\r\n";
+    req += "\r\n";
+    req += "hello";
+
+    const std::string res = c.request(req);
+    assert(status_of(res) == 400);
+}
+
+void test_transfer_encoding_is_not_implemented() {
+    TestServer srv;
+    RawClient c(srv.port());
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Transfer-Encoding: chunked\r\n";
+    req += "\r\n";
+    req += "5\r\nhello\r\n0\r\n\r\n";
+
+    const std::string res = c.request(req);
+    assert(status_of(res) == 501);
+}
+
+void test_missing_host_is_rejected() {
+    TestServer srv;
+    RawClient c(srv.port());
+    std::string req = "GET /health HTTP/1.1\r\n";
+    req += "Connection: close\r\n";
+    req += "\r\n";
+
+    const std::string res = c.request(req);
+    assert(status_of(res) == 400);
+}
+
+void test_oversized_head_is_rejected() {
+    TestServer srv;
+    RawClient c(srv.port());
+    std::string req = "GET /health HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "X-Filler: ";
+    req.append(zynta::kMaxHeadBytes + 1024, 'a');
+    req += "\r\n\r\n";
+
+    const std::string res = c.request(req);
+    assert(status_of(res) == 431);
+}
+
+void test_oversized_body_is_rejected() {
+    TestServer srv;
+    RawClient c(srv.port());
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Content-Type: application/json\r\n";
+    req += "Content-Length: " + std::to_string(zynta::kMaxBodyBytes + 1) + "\r\n";
+    req += "\r\n";
+
+    const std::string res = c.request(req);
+    assert(status_of(res) == 413);
+}
+
+void test_ordinary_request_still_works() {
+    TestServer srv;
+    RawClient c(srv.port());
+    std::string req = "GET /health HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "\r\n";
+
+    const std::string res = c.request(req);
+    assert(status_of(res) == 200);
+    assert(body_of(res) == "\"ok\"");
+}
+
+} // namespace
+
+int main() {
+    test_ordinary_request_still_works();
+    test_lowercase_header_names_are_honoured();
+    test_uppercase_header_names_are_honoured();
+    test_content_type_with_parameters_is_json();
+    test_malformed_content_length_is_rejected();
+    test_negative_content_length_is_rejected();
+    test_truncated_body_is_rejected();
+    test_conflicting_content_length_is_rejected();
+    test_transfer_encoding_is_not_implemented();
+    test_missing_host_is_rejected();
+    test_oversized_head_is_rejected();
+    test_oversized_body_is_rejected();
+    std::printf("http framing tests ok\n");
+    return 0;
+}
