@@ -193,6 +193,16 @@ public:
             r.body = "{\"ok\":true}";
             return r;
         });
+        // A handler that builds a response and then changes its status
+        // afterwards. The reason phrase on the wire has to follow the
+        // status code that is finally sent, not the one the response was
+        // built with.
+        server_->router().add("GET", "/upgraded", [](const zynta::Request&) {
+            zynta::Response r = zynta::Response::json(
+                404, zynta::Value::make_dict({{"error", zynta::Value::make_string("gone")}}));
+            r.status = 500;
+            return r;
+        });
 
         std::shared_ptr<zynta::Server> srv = server_;
         thread_ = std::thread([srv] { srv->run("127.0.0.1", 0); });
@@ -295,6 +305,17 @@ void test_invalid_status_code_is_not_sent() {
     assert(body_of(res).find("999") != std::string::npos);
 }
 
+void test_reason_phrase_follows_a_status_changed_after_the_response_was_built() {
+    TestServer srv;
+    RawClient c(srv.port());
+    const std::string res = c.request(simple_request("GET", "/upgraded"));
+    // The handler built the response as a 404 and then changed the status
+    // to 500. If the reason phrase were frozen when the response was
+    // built, the wire would say "HTTP/1.1 500 Not Found".
+    assert(status_of(res) == 500);
+    assert(reason_of(res) == "Internal Server Error");
+}
+
 }  // namespace
 
 int main() {
@@ -306,6 +327,7 @@ int main() {
     test_created_reason_phrase();
     test_registered_method_still_works();
     test_invalid_status_code_is_not_sent();
+    test_reason_phrase_follows_a_status_changed_after_the_response_was_built();
     std::printf("http status tests ok\n");
     return 0;
 }

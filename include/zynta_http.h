@@ -312,10 +312,17 @@ struct Response {
     // clients (and humans reading a log) read the reason phrase as the
     // server's own description of what happened. This overload derives
     // the phrase from the code so the two cannot drift apart.
+    //
+    // The phrase is derived when the response is serialized, not when the
+    // response is built, so that a handler which builds a response and
+    // then changes its status (a common pattern: answer with a 404 and
+    // upgrade it to a 500 when the fallback lookup fails) still gets a
+    // phrase that matches the status code that reaches the wire. Setting
+    // the phrase here would freeze it at build time and let the two drift
+    // apart after all ("HTTP/1.1 500 Not Found").
     static Response json(int code, const ValuePtr& v) {
         Response r;
         r.status = code;
-        r.reason = http_reason_phrase(code);
         r.headers["Content-Type"] = "application/json";
         r.body = json_stringify(v, JsonStyle::Compact);
         return r;
