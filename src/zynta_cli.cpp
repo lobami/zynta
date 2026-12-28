@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -21,11 +22,21 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <sys/wait.h>
+#endif
+
+#include "zynta_config.h"
+
 namespace fs = std::filesystem;
 
 namespace {
 
-void die(const std::string& msg) {
+// die() never returns, so the compiler knows a function that ends
+// with a call to it has no missing return.
+[[noreturn]] void die(const std::string& msg) {
     std::fprintf(stderr, "\033[1;31merror:\033[0m %s\n", msg.c_str());
     std::exit(1);
 }
@@ -47,6 +58,40 @@ void write_file(const fs::path& path, const std::string& body) {
     std::ofstream f(path);
     if (!f) die("cannot write " + path.string());
     f << body;
+}
+
+// The exit code of a child that was waited for. std::system() hands
+// back the wait status, whose low byte holds the exit code and whose next
+// byte holds the signal; taking the status as an int would report a failed
+// server as a success (exit 0), which is exactly the failure a command
+// like this should surface.
+int exit_status_of(int status) {
+#ifdef _WIN32
+    return status & 0xff;
+#else
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return status;
+#endif
+}
+
+// Set an environment variable for this process (and therefore for the
+// `novis` child we spawn). putenv() does not copy the string, so the
+// storage has to outlive the call and must never be moved afterwards:
+// a deque keeps the address of an element stable, and each name is only
+// ever written once, so the pointer putenv() keeps stays valid.
+void set_env(const std::string& name, const std::string& value) {
+    static std::deque<std::string> slots;
+    slots.push_back(name + "=" + value);
+    putenv(&slots.back()[0]);
+}
+
+std::string read_file(const fs::path& path) {
+    std::ifstream f(path);
+    if (!f) die("cannot read " + path.string());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
 }
 
 // Render a template by replacing {{var}} placeholders. Keep it simple —
@@ -171,8 +216,68 @@ int cmd_new(int argc, char** argv) {
 int cmd_dev(int /*argc*/, char** /*argv*/) {
     // shell out to `novis zynta-serve app.zynta`. We assume `novis` is on PATH.
     if (!fs::exists("app.zynta")) die("no app.zynta in current directory");
-    say("starting zynta dev server (novis zynta-serve app.zynta)");
-    return std::system("novis zynta-serve app.zynta");
+
+    // The project file (zynta.toml) decides the address the server binds
+    // to and the database the app talks to. Both are handed to the novis
+    // runtime through the environment: ZYNTA_HOST / ZYNTA_PORT override
+    // the address written in the app source, ZYNTA_DB_URL selects the
+    // database. An environment variable that is already set wins over the
+    // file, so a developer can override the config without editing it.
+    std::string address = "the address in app.zynta";
+    if (fs::exists("zynta.toml")) {
+        // A directory (or any other non-regular file) named zynta.toml
+        // cannot be read as a project file. Opening it would silently
+        // yield an empty file, and an empty file is a valid project file
+        // with no settings - so the server would start on an address the
+        // file never asked for. Say so instead.
+        if (!fs::is_regular_file("zynta.toml")) {
+            die("zynta.toml is not a regular file");
+        }
+        zynta::Config config;
+        zynta::ConfigResult parsed =
+            zynta::parse_config(read_file("zynta.toml"), &config);
+        if (!parsed.ok) die("zynta.toml: " + parsed.message);
+
+        if (config.server.has_host && !std::getenv("ZYNTA_HOST")) {
+            set_env("ZYNTA_HOST", config.server.host);
+        }
+        if (config.server.has_port && !std::getenv("ZYNTA_PORT")) {
+            set_env("ZYNTA_PORT", std::to_string(config.server.port));
+        }
+        if (config.db.has_url && !std::getenv("ZYNTA_DB_URL")) {
+            set_env("ZYNTA_DB_URL", config.db.url);
+        }
+        if (config.server.has_host || config.server.has_port) {
+            // Only say what the file really fixes. When the file sets the
+            // host but not the port, the server still binds the port from
+            // the app source - printing a made up port would send the
+            // user to an address that is not served.
+            std::string what;
+            if (config.server.has_host) what = "host " + config.server.host;
+            if (config.server.has_port) {
+                if (!what.empty()) what += ", ";
+                what += "port " + std::to_string(config.server.port);
+            }
+            if (config.server.has_host && config.server.has_port) {
+                address = "http://" + config.server.host + ":" +
+                          std::to_string(config.server.port);
+            } else {
+                address = what + " (the rest from app.zynta)";
+            }
+        }
+    }
+
+    say("starting zynta dev server on " + address +
+        " (novis zynta-serve app.zynta)");
+    // std::system() returns the wait status, not the exit code: the low
+    // byte holds the exit code, the next byte the signal. Truncating that
+    // to an int would report a failed server as a success (exit 0), which
+    // is exactly the failure this command should surface.
+    const int status = std::system("novis zynta-serve app.zynta");
+    if (status == -1) {
+        die("could not run 'novis zynta-serve app.zynta'");
+    }
+    return exit_status_of(status);
 }
 
 int cmd_build(int argc, char** argv) {
@@ -181,7 +286,13 @@ int cmd_build(int argc, char** argv) {
     if (!fs::exists("app.zynta")) die("no app.zynta in current directory");
     (void)argc; (void)argv;
     say("compiling app.zynta to a native binary");
-    return std::system("novis build app.zynta -o build/app");
+    // std::system() returns the wait status, not the exit code. Passing
+    // that raw status on would report a failed build as a success.
+    const int status = std::system("novis build app.zynta -o build/app");
+    if (status == -1) {
+        die("could not run 'novis build app.zynta -o build/app'");
+    }
+    return exit_status_of(status);
 }
 
 int cmd_help() {
