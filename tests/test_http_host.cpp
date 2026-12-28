@@ -97,6 +97,37 @@ int main() {
               "an empty host must bind 0.0.0.0, got '" + address + "'");
     }
 
+    // 5. A run that fails before it binds must not report the address of
+    //    an earlier, unrelated listener. The server used to keep the
+    //    address of the previous run, so a caller that read
+    //    bound_address() after a failed run was told about a socket that
+    //    this server never opened.
+    {
+        auto server = std::make_shared<zynta::Server>(2);
+        std::thread worker([server] { server->run("127.0.0.1", 0); });
+        for (int i = 0; i < 200 && server->bound_port() == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        check(server->bound_port() != 0, "the first run bound a port");
+        check(server->bound_address() == "127.0.0.1",
+              "the first run reports its address");
+        server->stop();
+        worker.join();
+
+        // The second run fails: the host cannot be resolved, so it never
+        // binds anything.
+        bool threw = false;
+        try {
+            server->run("no-such-host.invalid", 0);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        check(threw, "the second run fails");
+        check(server->bound_address().empty(),
+              "a failed run must not report the address of the earlier run, got '" +
+                  server->bound_address() + "'");
+    }
+
     if (failures == 0) {
         std::printf("zynta http host tests: ok\n");
         return 0;

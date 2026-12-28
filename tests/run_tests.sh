@@ -234,7 +234,26 @@ TOML
         exit 1
     fi
 
-    # 6c. Without a project file the app keeps the address in its source.
+    # 6c. A zynta.toml that is not a regular file is a loud error. It
+    #     used to be read as an empty file, and an empty file is a valid
+    #     project file with no settings - so the server started on the
+    #     app's own address instead of the one the file asked for.
+    rm -f "$PROJECT_DIR/zynta.toml"
+    mkdir -p "$PROJECT_DIR/zynta.toml"
+    if ( cd "$PROJECT_DIR" && PATH="$(dirname "$NOVIS_ABS"):$PATH" "$ROOT/bin/zynta" dev ) \
+        >/tmp/zynta_dev_dir_config.log 2>&1; then
+        echo "zynta dev should refuse to start with a directory named zynta.toml" >&2
+        cat /tmp/zynta_dev_dir_config.log >&2
+        exit 1
+    fi
+    if ! grep -q "not a regular file" /tmp/zynta_dev_dir_config.log; then
+        echo "zynta dev did not report that zynta.toml is not a regular file:" >&2
+        cat /tmp/zynta_dev_dir_config.log >&2
+        exit 1
+    fi
+    rm -rf "$PROJECT_DIR/zynta.toml"
+
+    # 6d. Without a project file the app keeps the address in its source.
     rm -f "$PROJECT_DIR/zynta.toml"
     setsid bash -c 'cd "$PROJECT_DIR" && PATH="$(dirname "$NOVIS_ABS"):$PATH" "$ROOT/bin/zynta" dev' \
         >/tmp/zynta_dev_no_config.log 2>&1 &
