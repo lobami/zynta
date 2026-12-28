@@ -24,6 +24,17 @@ jobs:
       - name: Build
         run: make build
 
+      # `zynta dev` shells out to `novis zynta-serve`, so the end-to-end
+      # test of the project file (the server has to bind the address from
+      # zynta.toml) needs a real novis binary. Without this checkout that
+      # test was silently skipped in CI. The novis checkout also finds the
+      # zynta headers next to it, which is where the novis build expects
+      # them.
+      - name: Check out the sibling novis project
+        run: |
+          git clone --depth 1 https://github.com/lobami/novis ../novis
+          make -C ../novis
+
       - name: Test
         run: bash tests/run_tests.sh
 
