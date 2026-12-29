@@ -347,6 +347,67 @@ void test_the_decoded_spelling_answers_when_it_was_registered_first() {
     assert(body_of(res).find("\"route\":\"decoded\"") != std::string::npos);
 }
 
+// An escape that decodes into a traversal segment is refused.
+//
+// The path as it arrived is the authority on the structure of the
+// request target: "/a/../b" asks for a path with a ".." segment, and
+// that is what the app saw before this change. "/a/%2e%2e/b" asks for
+// the same path, but an app that joins the path onto a filesystem path
+// (or that checks a prefix of it) would be walked out of the directory
+// it meant.
+void test_an_encoded_traversal_segment_is_refused() {
+    TestServer srv;
+    const std::string res = RawClient(srv.port()).request(
+        simple_request("GET", "/a/%2e%2e/b"));
+    assert(status_of(res) == 400);
+    assert(body_of(res).find("malformed request target") != std::string::npos);
+}
+
+// A traversal the client sent itself is not refused: the app saw such a
+// path before this change, so the answer does not change.
+void test_a_traversal_the_client_sent_is_not_refused() {
+    TestServer srv;
+    const std::string res = RawClient(srv.port()).request(
+        simple_request("GET", "/a/../b"));
+    // No route is registered for that path, so it is a 404 -- but not a
+    // 400: the client sent the ".." itself.
+    assert(status_of(res) == 404);
+}
+
+// A traversal that only an encoded slash puts there is refused too:
+// "%2F" decodes into a slash, so ".." becomes a segment of its own.
+void test_a_traversal_an_encoded_slash_puts_there_is_refused() {
+    TestServer srv;
+    const std::string res = RawClient(srv.port()).request(
+        simple_request("GET", "/a%2F..%2Fb"));
+    assert(status_of(res) == 400);
+    assert(body_of(res).find("malformed request target") != std::string::npos);
+}
+
+// A traversal the client sent itself is not refused, even when an
+// encoded slash earlier in the path shifts the segments that follow it:
+// "/a%2Fb/../c" carries the ".." in the raw bytes, so decoding only
+// splits a segment and does not add a traversal.
+void test_a_traversal_the_client_sent_after_an_encoded_slash_is_not_refused() {
+    TestServer srv;
+    const std::string res = RawClient(srv.port()).request(
+        simple_request("GET", "/a%2Fb/../c"));
+    // No route is registered for that path, so it is a 404 -- but not a
+    // 400: the client sent the ".." itself.
+    assert(status_of(res) == 404);
+}
+
+// A traversal that an escape adds after an encoded slash is still
+// refused: "/a%2Fb/%2e%2e/c" has one ".." in the raw bytes and two
+// in the decoded path.
+void test_a_traversal_an_escape_adds_after_an_encoded_slash_is_refused() {
+    TestServer srv;
+    const std::string res = RawClient(srv.port()).request(
+        simple_request("GET", "/a%2Fb/%2e%2e/c"));
+    assert(status_of(res) == 400);
+    assert(body_of(res).find("malformed request target") != std::string::npos);
+}
+
 void test_a_plain_path_is_not_changed() {
     TestServer srv;
     // A path without an escape is handed to the handler as it arrived.
@@ -355,6 +416,106 @@ void test_a_plain_path_is_not_changed() {
     assert(status_of(res) == 200);
     assert(body_of(res).find("\"path\":\"/only get\"") != std::string::npos);
     assert(body_of(res).find("\"raw_path\":\"/only%20get\"") != std::string::npos);
+}
+
+void test_a_route_of_another_method_does_not_shadow_the_encoded_spelling() {
+    // A route registered with the percent-encoded spelling of its path
+    // has to stay reachable even when a route of another method uses
+    // the decoded spelling of the same path. The client that asks for
+    // the encoded spelling means the resource of that method, so the
+    // route of the other method must not shadow it.
+    std::shared_ptr<zynta::Server> srv = std::make_shared<zynta::Server>(0);
+    srv->router().add("GET", "/mixed path", named_route("get-decoded"));
+    srv->router().add("POST", "/mixed%20path", named_route("post-encoded"));
+    std::thread th([srv] { srv->run("127.0.0.1", 0); });
+    for (int i = 0; i < 200 && srv->bound_port() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(srv->bound_port() != 0);
+    const std::string res = RawClient(srv->bound_port()).request(
+        simple_request("POST", "/mixed%20path"));
+    srv->stop();
+    th.detach();
+    assert(status_of(res) == 200);
+    assert(body_of(res).find("\"route\":\"post-encoded\"") != std::string::npos);
+}
+
+void test_an_encoded_slash_reaches_the_route_of_the_encoded_spelling() {
+    // An encoded slash ("%2F") is decoded like any other escape, so it
+    // names a path with a slash in it. A route registered with the
+    // encoded spelling of that path still has to answer, because the
+    // spelling the client sent is the fallback of the method.
+    std::shared_ptr<zynta::Server> srv = std::make_shared<zynta::Server>(0);
+    srv->router().add("GET", "/a%2Fb", named_route("encoded-slash"));
+    std::thread th([srv] { srv->run("127.0.0.1", 0); });
+    for (int i = 0; i < 200 && srv->bound_port() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(srv->bound_port() != 0);
+    const std::string res = RawClient(srv->bound_port()).request(
+        simple_request("GET", "/a%2Fb"));
+    srv->stop();
+    th.detach();
+    assert(status_of(res) == 200);
+    assert(body_of(res).find("\"route\":\"encoded-slash\"") != std::string::npos);
+}
+
+void test_an_encoded_slash_answers_the_decoded_spelling_when_both_exist() {
+    // When a path is registered with both spellings, the decoded one
+    // answers, whatever the order the routes were added in. This holds
+    // for an encoded slash as well.
+    std::shared_ptr<zynta::Server> srv = std::make_shared<zynta::Server>(0);
+    srv->router().add("GET", "/a%2Fb", named_route("encoded-slash"));
+    srv->router().add("GET", "/a/b", named_route("decoded-slash"));
+    std::thread th([srv] { srv->run("127.0.0.1", 0); });
+    for (int i = 0; i < 200 && srv->bound_port() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(srv->bound_port() != 0);
+    const std::string res = RawClient(srv->bound_port()).request(
+        simple_request("GET", "/a%2Fb"));
+    srv->stop();
+    th.detach();
+    assert(status_of(res) == 200);
+    assert(body_of(res).find("\"route\":\"decoded-slash\"") != std::string::npos);
+}
+
+void test_an_escape_is_matched_whatever_the_case_of_its_hex_digits() {
+    // The hexadecimal digits of a percent-encoded octet are case
+    // insensitive (RFC 3986 2.1): "%2F" and "%2f" are the same
+    // escape, so they name the same resource. A route registered with
+    // one spelling has to answer a request that uses the other.
+    std::shared_ptr<zynta::Server> srv = std::make_shared<zynta::Server>(0);
+    srv->router().add("GET", "/a%2fb", named_route("lower-hex"));
+    std::thread th([srv] { srv->run("127.0.0.1", 0); });
+    for (int i = 0; i < 200 && srv->bound_port() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(srv->bound_port() != 0);
+    const std::string res = RawClient(srv->bound_port()).request(
+        simple_request("GET", "/a%2Fb"));
+    srv->stop();
+    th.detach();
+    assert(status_of(res) == 200);
+    assert(body_of(res).find("\"route\":\"lower-hex\"") != std::string::npos);
+}
+
+void test_an_escape_is_matched_whatever_the_case_of_the_hex_digits_of_the_request() {
+    // The other direction: the route is registered with the upper case
+    // spelling and the client sends the lower case one.
+    std::shared_ptr<zynta::Server> srv = std::make_shared<zynta::Server>(0);
+    srv->router().add("GET", "/a%2Fb", named_route("upper-hex"));
+    std::thread th([srv] { srv->run("127.0.0.1", 0); });
+    for (int i = 0; i < 200 && srv->bound_port() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(srv->bound_port() != 0);
+    const std::string res = RawClient(srv->bound_port()).request(
+        simple_request("GET", "/a%2fb"));
+    srv->stop();
+    th.detach();
+    assert(status_of(res) == 200);
+    assert(body_of(res).find("\"route\":\"upper-hex\"") != std::string::npos);
 }
 
 }  // namespace
@@ -370,9 +531,19 @@ int main() {
     test_a_truncated_escape_is_left_alone();
     test_a_decoded_control_byte_is_refused();
     test_a_route_registered_with_the_encoded_spelling_still_works();
+    test_an_encoded_traversal_segment_is_refused();
+    test_a_traversal_the_client_sent_is_not_refused();
+    test_a_traversal_an_encoded_slash_puts_there_is_refused();
+    test_a_traversal_the_client_sent_after_an_encoded_slash_is_not_refused();
+    test_a_traversal_an_escape_adds_after_an_encoded_slash_is_refused();
     test_the_decoded_spelling_answers_whatever_the_order_is();
     test_the_decoded_spelling_answers_when_it_was_registered_first();
     test_a_plain_path_is_not_changed();
+    test_a_route_of_another_method_does_not_shadow_the_encoded_spelling();
+    test_an_encoded_slash_reaches_the_route_of_the_encoded_spelling();
+    test_an_encoded_slash_answers_the_decoded_spelling_when_both_exist();
+    test_an_escape_is_matched_whatever_the_case_of_its_hex_digits();
+    test_an_escape_is_matched_whatever_the_case_of_the_hex_digits_of_the_request();
     std::printf("http target tests ok\n");
     return 0;
 }

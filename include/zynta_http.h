@@ -279,6 +279,43 @@ inline int hex_digit_value(char c) {
     return -1;
 }
 
+// Whether two spellings of a path name the same escape sequence.
+//
+// The hexadecimal digits of a percent-encoded octet are case
+// insensitive (RFC 3986 §2.1): "%2F" and "%2f" are the same escape, so
+// they name the same resource. A route registered with one spelling has
+// to answer a request that uses the other.
+inline bool same_escape_spelling(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (a[i] == '%' && b[i] == '%' && i + 2 < a.size()) {
+            const int a_hi = hex_digit_value(a[i + 1]);
+            const int a_lo = hex_digit_value(a[i + 2]);
+            const int b_hi = hex_digit_value(b[i + 1]);
+            const int b_lo = hex_digit_value(b[i + 2]);
+            if (a_hi >= 0 && a_lo >= 0 && b_hi >= 0 && b_lo >= 0) {
+                if (a_hi != b_hi || a_lo != b_lo) return false;
+                i += 2;
+                continue;
+            }
+        }
+        if (a[i] != b[i]) return false;
+    }
+    return true;
+}
+
+// Whether a route registered with the given path answers a request
+// whose path is spelled the given way.
+//
+// The hexadecimal digits of a percent-encoded octet are case
+// insensitive (RFC 3986 §2.1): "%2F" and "%2f" are the same escape, so
+// they name the same resource. A route registered with one spelling has
+// to answer a request that uses the other.
+inline bool route_path_matches(const std::string& route_path,
+                               const std::string& spelling) {
+    return route_path == spelling || same_escape_spelling(route_path, spelling);
+}
+
 // Percent-decode the path part of a request target (RFC 3986 §2.1).
 //
 // A percent-encoded path has to reach the route it names: a client that
@@ -298,7 +335,9 @@ inline int hex_digit_value(char c) {
 //    would smuggle a NUL into the path. The caller answers 400.
 //
 // A decoded space (0x20) is allowed: it is the most common escape and
-// it is not a control character.
+// it is not a control character. A decoded slash (0x2F) is allowed
+// too: an encoded slash names a path that contains a slash, like every
+// other escape names the byte it encodes.
 inline bool percent_decode_path(const std::string& in, std::string& out) {
     out.clear();
     out.reserve(in.size());
@@ -329,6 +368,61 @@ inline bool percent_decode_path(const std::string& in, std::string& out) {
         i += 2;
     }
     return true;
+}
+
+// The segments of a path, split at the slashes.
+inline std::vector<std::string> split_path_segments(const std::string& path) {
+    std::vector<std::string> segments;
+    std::size_t start = 0;
+    while (true) {
+        const std::size_t end = path.find('/', start);
+        if (end == std::string::npos) {
+            segments.push_back(path.substr(start));
+            break;
+        }
+        segments.push_back(path.substr(start, end - start));
+        start = end + 1;
+    }
+    return segments;
+}
+
+// Whether decoding the path turned a segment that was not a traversal
+// into one.
+//
+// The path as it arrived is the authority on the structure of the
+// request target. A client that sends "/a/../b" asks for a path with a
+// ".." segment in it, and that is what the app saw before this change.
+// A client that sends "/a/%2e%2e/b" asks for the same path, but the
+// escape decodes into a ".." segment that the raw bytes did not carry:
+// an app that joins the path onto a filesystem path (or that checks a
+// prefix of it) would be walked out of the directory it meant.
+//
+// Such a request is refused, so decoding can never add a traversal the
+// client did not send itself. The caller answers 400.
+inline bool decoding_adds_a_traversal_segment(const std::string& raw_path,
+                                              const std::string& decoded_path) {
+    // The segments are counted, not compared pairwise. Decoding can only
+    // add a segment, never remove one: an escape that decodes into a
+    // slash ("%2F") splits the segment it was in, and every other
+    // escape replaces bytes inside a segment. A raw segment that is a
+    // traversal stays one -- "." and ".." carry no escape -- so the
+    // number of traversal segments in the decoded path is the number
+    // the raw path had plus the number decoding added.
+    //
+    // A pairwise comparison would not do: an encoded slash shifts the
+    // segments that follow it, so the i-th decoded segment is not the
+    // i-th raw segment any more. "/a%2Fb/../c" carries a ".." the
+    // client sent itself, even though the ".." is the fourth decoded
+    // segment and the third raw one.
+    std::size_t raw_traversals = 0;
+    for (const std::string& segment : split_path_segments(raw_path)) {
+        if (segment == "." || segment == "..") ++raw_traversals;
+    }
+    std::size_t decoded_traversals = 0;
+    for (const std::string& segment : split_path_segments(decoded_path)) {
+        if (segment == "." || segment == "..") ++decoded_traversals;
+    }
+    return decoded_traversals > raw_traversals;
 }
 
 // Whether the request that is being read is a HEAD request. The method
@@ -493,9 +587,12 @@ public:
         routes_.push_back({method, path, std::move(h)});
     }
     bool dispatch(const Request& req, Response& res) const {
-        const std::string path = addressed_path(req);
+        // The spelling of the path a route is matched against is
+        // decided per method, not for the whole router: see
+        // spelling_for() below.
+        const std::string path = spelling_for(req, req.method);
         for (const auto& r : routes_) {
-            if (r.method == req.method && r.path == path) {
+            if (r.method == req.method && route_path_matches(r.path, path)) {
                 res = r.handler(req);
                 return true;
             }
@@ -515,8 +612,9 @@ public:
         // server strips the content afterwards, so the handler does not
         // have to know that the client asked for the headers only.
         if (req.method == "HEAD") {
+            const std::string get_path = spelling_for(req, "GET");
             for (const auto& r : routes_) {
-                if (r.method == "GET" && r.path == path) {
+                if (r.method == "GET" && route_path_matches(r.path, get_path)) {
                     Request get_req = req;
                     get_req.method = "GET";
                     res = r.handler(get_req);
@@ -531,12 +629,9 @@ public:
         // collection is the usual case).
         std::vector<std::string> allowed;
         bool has_get = false;
-        for (const auto& r : routes_) {
-            if (r.path != path) continue;
-            if (std::find(allowed.begin(), allowed.end(), r.method) == allowed.end()) {
-                allowed.push_back(r.method);
-            }
-            if (r.method == "GET") has_get = true;
+        for (const auto& m : answering_methods(req)) {
+            allowed.push_back(m);
+            if (m == "GET") has_get = true;
         }
         // A path that answers GET also answers HEAD (RFC 9110 §9.3.2),
         // so HEAD is one of the methods the target supports even when
@@ -577,8 +672,8 @@ public:
     }
     std::size_t size() const { return routes_.size(); }
 private:
-    // The path of the resource the request names, in the spelling the
-    // routes are registered with.
+    // The spelling of the path that the routes of the given method are
+    // matched against.
     //
     // The decoded path is the ordinary spelling: a client that asks for
     // "/hello%20world" means the resource "/hello world", so the
@@ -588,16 +683,41 @@ private:
     // its path keeps answering too, but only when no route was
     // registered with the decoded spelling. The decoded spelling wins,
     // so a request never depends on the order the routes were added in.
-    std::string addressed_path(const Request& req) const {
+    //
+    // The choice is made per method. A route registered with the
+    // encoded spelling has to stay reachable even when a route of
+    // another method uses the decoded spelling of the same path: the
+    // client that asks for the encoded spelling means the resource of
+    // that method, and a route of another method must not shadow it.
+    std::string spelling_for(const Request& req, const std::string& method) const {
         for (const auto& r : routes_) {
-            if (r.path == req.path) return req.path;
+            if (r.method == method && route_path_matches(r.path, req.path)) return req.path;
         }
         if (!req.raw_path.empty() && req.raw_path != req.path) {
             for (const auto& r : routes_) {
-                if (r.path == req.raw_path) return req.raw_path;
+                if (r.method == method && route_path_matches(r.path, req.raw_path)) return req.raw_path;
             }
         }
         return req.path;
+    }
+
+    // The methods that answer this request: the methods whose routes
+    // are registered with the spelling that request is matched against.
+    std::vector<std::string> answering_methods(const Request& req) const {
+        std::vector<std::string> methods;
+        for (const auto& r : routes_) {
+            if (std::find(methods.begin(), methods.end(), r.method) != methods.end()) {
+                continue;
+            }
+            const std::string spelling = spelling_for(req, r.method);
+            for (const auto& s : routes_) {
+                if (s.method == r.method && route_path_matches(s.path, spelling)) {
+                    methods.push_back(r.method);
+                    break;
+                }
+            }
+        }
+        return methods;
     }
     std::vector<Route> routes_;
 };
@@ -1032,6 +1152,12 @@ private:
         req.raw_path = req.path;
         std::string decoded_path;
         if (!percent_decode_path(req.path, decoded_path)) {
+            fail(cfd, 400, "malformed request target");
+            return;
+        }
+        // Decoding may not add a traversal the client did not send: the
+        // raw path is the authority on the structure of the target.
+        if (decoding_adds_a_traversal_segment(req.raw_path, decoded_path)) {
             fail(cfd, 400, "malformed request target");
             return;
         }
