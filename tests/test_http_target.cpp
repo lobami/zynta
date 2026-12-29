@@ -146,6 +146,16 @@ zynta::Response echo_request(const zynta::Request& req) {
     }));
 }
 
+// A handler that names the route it belongs to: the test below needs to
+// know which of two routes answered the request.
+zynta::Handler named_route(const std::string& name) {
+    return [name](const zynta::Request&) {
+        return zynta::Response::json(200, zynta::Value::make_dict({
+            {"route", zynta::Value::make_string(name)},
+        }));
+    };
+}
+
 class TestServer {
 public:
     explicit TestServer(std::size_t workers = 0) {
@@ -168,6 +178,12 @@ public:
         // A route that was registered with the percent-encoded spelling
         // of its path: it has to keep working.
         server_->router().add("GET", "/enc%20space", echo_request);
+        // The same path registered with both spellings: the decoded
+        // spelling has to answer, whatever the order the routes were
+        // added in. These two routes are in different servers, because
+        // the order is what is under test.
+        server_->router().add("GET", "/both%20space", named_route("encoded"));
+        server_->router().add("GET", "/both space", named_route("decoded"));
 
         std::shared_ptr<zynta::Server> srv = server_;
         thread_ = std::thread([srv] { srv->run("127.0.0.1", 0); });
@@ -294,6 +310,43 @@ void test_a_route_registered_with_the_encoded_spelling_still_works() {
     assert(body_of(res).find("\"raw_path\":\"/enc%20space\"") != std::string::npos);
 }
 
+// A path that is registered with both spellings is answered by the
+// route that was registered with the decoded spelling.
+//
+// The answer of a request must not depend on the order the routes were
+// added in: a route registered with the percent-encoded spelling of a
+// path could shadow the route registered with its decoded spelling, and
+// then the resource the client named would be answered by the wrong
+// route.
+void test_the_decoded_spelling_answers_whatever_the_order_is() {
+    TestServer srv;
+    // The encoded spelling was registered first: the decoded spelling
+    // still answers.
+    const std::string res = RawClient(srv.port()).request(
+        simple_request("GET", "/both%20space"));
+    assert(status_of(res) == 200);
+    assert(body_of(res).find("\"route\":\"decoded\"") != std::string::npos);
+}
+
+void test_the_decoded_spelling_answers_when_it_was_registered_first() {
+    // The same path with the routes added the other way round: the
+    // answer is the same.
+    std::shared_ptr<zynta::Server> srv = std::make_shared<zynta::Server>(0);
+    srv->router().add("GET", "/both space", named_route("decoded"));
+    srv->router().add("GET", "/both%20space", named_route("encoded"));
+    std::thread th([srv] { srv->run("127.0.0.1", 0); });
+    for (int i = 0; i < 200 && srv->bound_port() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(srv->bound_port() != 0);
+    const std::string res = RawClient(srv->bound_port()).request(
+        simple_request("GET", "/both%20space"));
+    srv->stop();
+    th.detach();
+    assert(status_of(res) == 200);
+    assert(body_of(res).find("\"route\":\"decoded\"") != std::string::npos);
+}
+
 void test_a_plain_path_is_not_changed() {
     TestServer srv;
     // A path without an escape is handed to the handler as it arrived.
@@ -317,6 +370,8 @@ int main() {
     test_a_truncated_escape_is_left_alone();
     test_a_decoded_control_byte_is_refused();
     test_a_route_registered_with_the_encoded_spelling_still_works();
+    test_the_decoded_spelling_answers_whatever_the_order_is();
+    test_the_decoded_spelling_answers_when_it_was_registered_first();
     test_a_plain_path_is_not_changed();
     std::printf("http target tests ok\n");
     return 0;
