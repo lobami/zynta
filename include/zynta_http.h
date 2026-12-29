@@ -286,7 +286,14 @@ inline bool request_is_head(const std::string& raw) {
     // HTAB) or at the end of the request line, so a request line that
     // is malformed after the method ("HEAD" without a target) is still
     // recognised as a HEAD request and answered without content.
-    if (raw.size() == n) return true;
+    //
+    // The separator has to have arrived before the method is called
+    // HEAD: the bytes that have arrived so far may still be the prefix
+    // of a longer token ("HEADX"), and a request that is refused before
+    // the token is complete must not be answered as if it were a HEAD
+    // request. Until the separator shows up the method is unknown, and
+    // an unknown method is not a HEAD request.
+    if (raw.size() == n) return false;
     const char sep = raw[n];
     return sep == ' ' || sep == '\t' || sep == '\r' || sep == '\n';
 }
@@ -437,6 +444,14 @@ public:
         // server that supports GET SHOULD support HEAD, so a client that
         // only wants the headers (a health check, a cache validator, a
         // link checker) is not told that the resource does not exist.
+        //
+        // The handler sees the request as it was sent (method "HEAD"),
+        // the way the common frameworks do it: the answer is the one
+        // the GET would have produced, minus the content. A handler
+        // that answers differently for HEAD than for GET therefore
+        // produces a different length, which is what RFC 9110 §9.3.2
+        // asks for ("the same header fields ... as it would have sent
+        // if the request method had been GET").
         if (req.method == "HEAD") {
             for (const auto& r : routes_) {
                 if (r.method == "GET" && r.path == req.path) {
@@ -1059,7 +1074,11 @@ private:
         // response to a HEAD request." The header fields stay, so the
         // client sees the same Content-Length the GET would have
         // carried, and only the bytes of the body are left out.
-        if (body_allowed && req.method != "HEAD") out << res.body;
+        //
+        // The flag is used here and not req.method, so that the normal
+        // response and the error response agree on what a HEAD request
+        // is: one source of truth for both.
+        if (body_allowed && !head_request_) out << res.body;
         std::string raw_out = out.str();
         // The write has its own budget, and it starts now: a handler
         // that took a long time must still get its answer, while a peer

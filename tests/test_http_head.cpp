@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -134,8 +135,11 @@ std::string body_of(const std::string& response) {
 
 class TestServer {
 public:
-    explicit TestServer(std::size_t workers = 0) {
+    // The timeouts can be shortened, so a test does not have to wait
+    // for the defaults.
+    explicit TestServer(std::size_t workers = 0, int recv_ms = 0) {
         server_ = std::make_shared<zynta::Server>(workers);
+        if (recv_ms > 0) server_->set_timeouts(recv_ms, recv_ms, recv_ms * 4);
         server_->router().add("GET", "/items", [](const zynta::Request&) {
             return zynta::Response::json(200, zynta::Value::make_dict({
                 {"items", zynta::Value::make_array({})},
@@ -154,6 +158,41 @@ public:
             return zynta::Response::json(201, zynta::Value::make_dict({
                 {"id", zynta::Value::make_int(1)},
             }));
+        });
+        // A path that answers GET and POST: a HEAD request has to be
+        // answered by the GET handler, because HEAD is GET without the
+        // content.
+        server_->router().add("GET", "/both", [](const zynta::Request&) {
+            return zynta::Response::json(200, zynta::Value::make_dict({
+                {"via", zynta::Value::make_string("get")},
+            }));
+        });
+        server_->router().add("POST", "/both", [](const zynta::Request&) {
+            return zynta::Response::json(201, zynta::Value::make_dict({
+                {"via", zynta::Value::make_string("post")},
+            }));
+        });
+        // An explicitly registered HEAD route wins over the GET route of
+        // the same path: the handler that was written for HEAD is the
+        // one the server has to ask.
+        server_->router().add("HEAD", "/explicit", [](const zynta::Request&) {
+            zynta::Response r;
+            r.status = 200;
+            r.headers["Content-Type"] = "text/plain";
+            r.body = "explicit head";
+            return r;
+        });
+        server_->router().add("GET", "/explicit", [](const zynta::Request&) {
+            zynta::Response r;
+            r.status = 200;
+            r.headers["Content-Type"] = "text/plain";
+            r.body = "explicit get";
+            return r;
+        });
+        // A handler that throws: the server answers 500 instead of
+        // dropping the connection.
+        server_->router().add("GET", "/boom", [](const zynta::Request&) -> zynta::Response {
+            throw std::runtime_error("handler failed");
         });
 
         std::shared_ptr<zynta::Server> srv = server_;
@@ -270,6 +309,69 @@ void test_a_method_that_only_looks_like_head_is_not_a_head_request() {
     assert(body_of(res).find("method not allowed") != std::string::npos);
 }
 
+void test_head_on_a_path_with_get_and_post_is_answered_by_get() {
+    TestServer srv;
+    const std::string head = RawClient(srv.port()).request(simple_request("HEAD", "/both"));
+    // HEAD is GET without the content, so the GET handler answers it --
+    // not the POST handler, which would report the wrong representation.
+    assert(status_of(head) == 200);
+    assert(header_of(head, "Content-Length") ==
+           header_of(RawClient(srv.port()).request(simple_request("GET", "/both")),
+                     "Content-Length"));
+    assert(body_of(head).empty());
+}
+
+void test_an_explicit_head_route_wins_over_the_get_route() {
+    TestServer srv;
+    const std::string head = RawClient(srv.port()).request(simple_request("HEAD", "/explicit"));
+    // The server answers a HEAD request with the handler that was
+    // registered for HEAD when there is one: that handler is the one
+    // that knows what a HEAD answer to this path looks like.
+    assert(status_of(head) == 200);
+    assert(header_of(head, "Content-Length") == "13");
+    assert(body_of(head).empty());
+}
+
+void test_a_throwing_handler_answers_a_head_request_without_content() {
+    TestServer srv;
+    const std::string head = RawClient(srv.port()).request(simple_request("HEAD", "/boom"));
+    // The handler throws, so the server answers 500 instead of dropping
+    // the connection. A HEAD request still gets no content, not even in
+    // the error answer.
+    assert(status_of(head) == 500);
+    assert(body_of(head).empty());
+}
+
+void test_head_with_a_request_body_is_still_answered_without_content() {
+    TestServer srv;
+    // A HEAD request that carries a body is unusual but legal: the
+    // server reads the body and answers the same way.
+    const std::string head = RawClient(srv.port()).request(
+        "HEAD /text HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 3\r\n\r\nabc");
+    assert(status_of(head) == 200);
+    assert(header_of(head, "Content-Length") == "10");
+    assert(body_of(head).empty());
+}
+
+void test_a_partial_method_is_not_yet_a_head_request() {
+    // A short read timeout, so the server gives up on the incomplete
+    // request quickly.
+    TestServer srv(0, 300);
+    RawClient c(srv.port());
+    // The client sends the first four bytes of a method and stops. The
+    // server cannot know yet whether the method is "HEAD" or
+    // "HEADX": the token is not finished, so the method is unknown.
+    const std::string res = c.request("HEAD", 4000);
+    // The answer is the timeout error, and it carries its content: the
+    // request was not known to be a HEAD request, and a client that is
+    // waiting for the bytes the Content-Length announces has to get
+    // them or the connection has to end.
+    assert(status_of(res) == 408);
+    assert(!body_of(res).empty());
+    assert(header_of(res, "Content-Length") ==
+           std::to_string(body_of(res).size()));
+}
+
 }  // namespace
 
 int main() {
@@ -281,6 +383,11 @@ int main() {
     test_head_on_a_path_without_get_is_405_with_allow();
     test_a_broken_head_request_is_answered_without_content();
     test_a_method_that_only_looks_like_head_is_not_a_head_request();
+    test_head_on_a_path_with_get_and_post_is_answered_by_get();
+    test_an_explicit_head_route_wins_over_the_get_route();
+    test_a_throwing_handler_answers_a_head_request_without_content();
+    test_head_with_a_request_body_is_still_answered_without_content();
+    test_a_partial_method_is_not_yet_a_head_request();
     std::printf("http head tests ok\n");
     return 0;
 }
