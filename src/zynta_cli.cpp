@@ -280,6 +280,21 @@ int cmd_dev(int /*argc*/, char** /*argv*/) {
     return exit_status_of(status);
 }
 
+// Put the artifact of an earlier build back in place. A build that
+// fails must not leave the project without the last binary that worked.
+void restore_previous_artifact(const std::string& artifact, const std::string& backup) {
+    std::error_code ec;
+    if (!fs::exists(backup, ec) || ec) return;
+    std::error_code rm_ec;
+    fs::remove(artifact, rm_ec);
+    std::error_code ren_ec;
+    fs::rename(backup, artifact, ren_ec);
+    if (ren_ec) {
+        std::fprintf(stderr, "\033[1;33mwarning:\033[0m the previous artifact could not be restored; it is kept at %s\n",
+                     backup.c_str());
+    }
+}
+
 int cmd_build(int argc, char** argv) {
     // `zynta build` produces a native binary at ./build/app using the novis
     // native backend. We delegate to `novis build app.zynta`.
@@ -296,27 +311,37 @@ int cmd_build(int argc, char** argv) {
     if (ec && !fs::exists("build")) {
         die("cannot create the build directory: " + ec.message());
     }
-    // An artifact from an earlier build is removed before the new one
-    // starts. Otherwise a build that fails leaves the old binary in
-    // place, and the user cannot tell a stale artifact from a fresh
-    // one - the command would report success over a binary that does
-    // not contain the current source.
+    // An artifact from an earlier build is moved aside before the new
+    // one starts, not deleted. Two things have to hold at the same time:
+    // the artifact the command reports has to be the one this build
+    // produced, and a build that fails must not throw away the last
+    // binary that worked. The old artifact is therefore renamed out of
+    // the way and put back when the build does not produce a new one.
+    const std::string artifact = "build/app";
+    const std::string backup = "build/.app.previous";
     {
         std::error_code rm_ec;
-        fs::remove("build/app", rm_ec);
-        // A removal that failed leaves the old binary in place, and the
-        // check below would report that stale artifact as the result of
-        // this build. The command stops here instead: a build that cannot
-        // clear the artifact it is about to replace must not claim it
-        // produced one.
-        if (rm_ec && fs::exists("build/app")) {
-            die("cannot remove the previous build/app: " + rm_ec.message());
+        fs::remove(backup, rm_ec);
+    }
+    if (fs::exists(artifact)) {
+        std::error_code ren_ec;
+        fs::rename(artifact, backup, ren_ec);
+        if (ren_ec) {
+            // The rename failed (an odd filesystem, a directory in the
+            // way). Fall back to removing the artifact: a stale binary
+            // must never be reported as the result of this build.
+            std::error_code rm_ec;
+            fs::remove(artifact, rm_ec);
+            if (rm_ec && fs::exists(artifact)) {
+                die("cannot remove the previous build/app: " + rm_ec.message());
+            }
         }
     }
     // std::system() returns the wait status, not the exit code. Passing
     // that raw status on would report a failed build as a success.
     const int status = std::system("novis build app.zynta -o build/app");
     if (status == -1) {
+        restore_previous_artifact(artifact, backup);
         die("could not run 'novis build app.zynta -o build/app'");
     }
     const int rc = exit_status_of(status);
@@ -324,15 +349,37 @@ int cmd_build(int argc, char** argv) {
         // The compiler's own diagnostic has already been printed by the
         // child process, so the message here names what is missing rather
         // than repeating it.
+        restore_previous_artifact(artifact, backup);
         std::fprintf(stderr, "\033[1;31merror:\033[0m the build failed; build/app was not produced\n");
         return rc;
     }
     // A successful exit is not proof of an artifact: the compiler can be
     // swapped for another one, and the user is left with a project that
     // has no binary. The command reports what it actually produced.
-    if (!fs::exists("build/app")) {
+    if (!fs::exists(artifact)) {
+        restore_previous_artifact(artifact, backup);
         std::fprintf(stderr, "\033[1;31merror:\033[0m the build reported success but build/app was not produced\n");
         return 1;
+    }
+    // The artifact has to be a program: a file the user cannot run is not
+    // the binary the command promised.
+    {
+        std::error_code st_ec;
+        const fs::file_status st = fs::status(artifact, st_ec);
+        const bool executable =
+            !st_ec && (st.permissions() & (fs::perms::owner_exec | fs::perms::group_exec |
+                                          fs::perms::others_exec)) != fs::perms::none;
+        if (!executable) {
+            std::error_code rm_ec;
+            fs::remove(artifact, rm_ec);
+            restore_previous_artifact(artifact, backup);
+            std::fprintf(stderr, "\033[1;31merror:\033[0m the build reported success but produced no executable at build/app\n");
+            return 1;
+        }
+    }
+    {
+        std::error_code rm_ec;
+        fs::remove(backup, rm_ec);
     }
     say("built build/app");
     return 0;

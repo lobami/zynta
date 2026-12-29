@@ -572,6 +572,71 @@ SHIM
         exit 1
     fi
 
+    # 6l. A build that fails must not take the last working binary
+    #      with it. The command moved the earlier artifact aside before
+    #      building; when the build produces nothing, the earlier binary
+    #      has to be back in place.
+    rm -rf "$PROJECT_DIR/build"
+    mkdir -p "$PROJECT_DIR/build"
+    printf '#!/bin/sh\necho the-earlier-binary\n' >"$PROJECT_DIR/build/app"
+    chmod +x "$PROJECT_DIR/build/app"
+    set +e
+    ( cd "$PROJECT_DIR" && PATH="$PROJECT_DIR/buildshim:$PATH" "$ROOT/bin/zynta" build ) \
+        >/tmp/zynta_build_keep.log 2>&1
+    build_status=$?
+    set -e
+    if [[ "$build_status" != 3 ]]; then
+        echo "zynta build did not report the exit code of the compiler (expected 3, got $build_status)" >&2
+        cat /tmp/zynta_build_keep.log >&2
+        exit 1
+    fi
+    if [[ ! -x "$PROJECT_DIR/build/app" ]]; then
+        echo "a failed build destroyed the binary of the previous build" >&2
+        cat /tmp/zynta_build_keep.log >&2
+        exit 1
+    fi
+    kept_out="$("$PROJECT_DIR/build/app")"
+    if [[ "$kept_out" != "the-earlier-binary" ]]; then
+        echo "the binary kept over a failed build does not run correctly: $kept_out" >&2
+        exit 1
+    fi
+    if [[ -e "$PROJECT_DIR/build/.app.previous" ]]; then
+        echo "a failed build left its backup of the previous artifact behind" >&2
+        exit 1
+    fi
+
+    # 6m. An artifact the user cannot run is not the binary the command
+    #      promised. The stand-in below writes a file that is not a
+    #      program, and the command has to reject it.
+    mkdir -p "$PROJECT_DIR/buildshim_noexec"
+    cat >"$PROJECT_DIR/buildshim_noexec/novis" <<'SHIM'
+#!/bin/sh
+for last; do :; done
+mkdir -p "$(dirname "$last")"
+printf 'not a program\n' >"$last"
+SHIM
+    chmod +x "$PROJECT_DIR/buildshim_noexec/novis"
+    rm -rf "$PROJECT_DIR/build"
+    set +e
+    ( cd "$PROJECT_DIR" && PATH="$PROJECT_DIR/buildshim_noexec:$PATH" "$ROOT/bin/zynta" build ) \
+        >/tmp/zynta_build_noexec.log 2>&1
+    build_status=$?
+    set -e
+    if [[ "$build_status" == 0 ]]; then
+        echo "zynta build reported success although the artifact cannot be run" >&2
+        cat /tmp/zynta_build_noexec.log >&2
+        exit 1
+    fi
+    if ! grep -q "no executable at build/app" /tmp/zynta_build_noexec.log; then
+        echo "zynta build did not say that the artifact is not a program:" >&2
+        cat /tmp/zynta_build_noexec.log >&2
+        exit 1
+    fi
+    if [[ -e "$PROJECT_DIR/build/app" ]]; then
+        echo "zynta build left an artifact behind that cannot be run" >&2
+        exit 1
+    fi
+
     # 6j. The whole chain with the real compiler: `zynta build` asks the
     #      novis compiler for build/app, and the artifact has to be there
     #      afterwards and has to run. The stand-ins above prove what the
