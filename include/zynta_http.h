@@ -298,7 +298,9 @@ inline int hex_digit_value(char c) {
 //    would smuggle a NUL into the path. The caller answers 400.
 //
 // A decoded space (0x20) is allowed: it is the most common escape and
-// it is not a control character.
+// it is not a control character. A decoded slash (0x2F) is allowed
+// too: an encoded slash names a path that contains a slash, like every
+// other escape names the byte it encodes.
 inline bool percent_decode_path(const std::string& in, std::string& out) {
     out.clear();
     out.reserve(in.size());
@@ -329,6 +331,55 @@ inline bool percent_decode_path(const std::string& in, std::string& out) {
         i += 2;
     }
     return true;
+}
+
+// The segments of a path, split at the slashes.
+inline std::vector<std::string> split_path_segments(const std::string& path) {
+    std::vector<std::string> segments;
+    std::size_t start = 0;
+    while (true) {
+        const std::size_t end = path.find('/', start);
+        if (end == std::string::npos) {
+            segments.push_back(path.substr(start));
+            break;
+        }
+        segments.push_back(path.substr(start, end - start));
+        start = end + 1;
+    }
+    return segments;
+}
+
+// Whether decoding the path turned a segment that was not a traversal
+// into one.
+//
+// The path as it arrived is the authority on the structure of the
+// request target. A client that sends "/a/../b" asks for a path with a
+// ".." segment in it, and that is what the app saw before this change.
+// A client that sends "/a/%2e%2e/b" asks for the same path, but the
+// escape decodes into a ".." segment that the raw bytes did not carry:
+// an app that joins the path onto a filesystem path (or that checks a
+// prefix of it) would be walked out of the directory it meant.
+//
+// Such a request is refused, so decoding can never add a traversal the
+// client did not send itself. The caller answers 400.
+inline bool decoding_adds_a_traversal_segment(const std::string& raw_path,
+                                              const std::string& decoded_path) {
+    // The segments of the two paths are compared pairwise. The raw path
+    // can have fewer segments than the decoded one: an encoded slash
+    // ("%2F") decodes into a slash, so it splits the segment it was in.
+    // A decoded segment that is a traversal is only a problem when the
+    // raw segment it came from was not the same traversal: a client
+    // that sent the ".." itself asked for it.
+    std::vector<std::string> raw_segments = split_path_segments(raw_path);
+    std::vector<std::string> decoded_segments = split_path_segments(decoded_path);
+    for (std::size_t i = 0; i < decoded_segments.size(); ++i) {
+        const std::string& decoded_segment = decoded_segments[i];
+        if (decoded_segment != "." && decoded_segment != "..") continue;
+        const std::string& raw_segment =
+            i < raw_segments.size() ? raw_segments[i] : std::string();
+        if (raw_segment != decoded_segment) return true;
+    }
+    return false;
 }
 
 // Whether the request that is being read is a HEAD request. The method
@@ -1058,6 +1109,12 @@ private:
         req.raw_path = req.path;
         std::string decoded_path;
         if (!percent_decode_path(req.path, decoded_path)) {
+            fail(cfd, 400, "malformed request target");
+            return;
+        }
+        // Decoding may not add a traversal the client did not send: the
+        // raw path is the authority on the structure of the target.
+        if (decoding_adds_a_traversal_segment(req.raw_path, decoded_path)) {
             fail(cfd, 400, "malformed request target");
             return;
         }

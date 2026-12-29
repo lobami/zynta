@@ -347,6 +347,43 @@ void test_the_decoded_spelling_answers_when_it_was_registered_first() {
     assert(body_of(res).find("\"route\":\"decoded\"") != std::string::npos);
 }
 
+// An escape that decodes into a traversal segment is refused.
+//
+// The path as it arrived is the authority on the structure of the
+// request target: "/a/../b" asks for a path with a ".." segment, and
+// that is what the app saw before this change. "/a/%2e%2e/b" asks for
+// the same path, but an app that joins the path onto a filesystem path
+// (or that checks a prefix of it) would be walked out of the directory
+// it meant.
+void test_an_encoded_traversal_segment_is_refused() {
+    TestServer srv;
+    const std::string res = RawClient(srv.port()).request(
+        simple_request("GET", "/a/%2e%2e/b"));
+    assert(status_of(res) == 400);
+    assert(body_of(res).find("malformed request target") != std::string::npos);
+}
+
+// A traversal the client sent itself is not refused: the app saw such a
+// path before this change, so the answer does not change.
+void test_a_traversal_the_client_sent_is_not_refused() {
+    TestServer srv;
+    const std::string res = RawClient(srv.port()).request(
+        simple_request("GET", "/a/../b"));
+    // No route is registered for that path, so it is a 404 -- but not a
+    // 400: the client sent the ".." itself.
+    assert(status_of(res) == 404);
+}
+
+// A traversal that only an encoded slash puts there is refused too:
+// "%2F" decodes into a slash, so ".." becomes a segment of its own.
+void test_a_traversal_an_encoded_slash_puts_there_is_refused() {
+    TestServer srv;
+    const std::string res = RawClient(srv.port()).request(
+        simple_request("GET", "/a%2F..%2Fb"));
+    assert(status_of(res) == 400);
+    assert(body_of(res).find("malformed request target") != std::string::npos);
+}
+
 void test_a_plain_path_is_not_changed() {
     TestServer srv;
     // A path without an escape is handed to the handler as it arrived.
@@ -432,6 +469,9 @@ int main() {
     test_a_truncated_escape_is_left_alone();
     test_a_decoded_control_byte_is_refused();
     test_a_route_registered_with_the_encoded_spelling_still_works();
+    test_an_encoded_traversal_segment_is_refused();
+    test_a_traversal_the_client_sent_is_not_refused();
+    test_a_traversal_an_encoded_slash_puts_there_is_refused();
     test_the_decoded_spelling_answers_whatever_the_order_is();
     test_the_decoded_spelling_answers_when_it_was_registered_first();
     test_a_plain_path_is_not_changed();
