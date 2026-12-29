@@ -286,13 +286,39 @@ int cmd_build(int argc, char** argv) {
     if (!fs::exists("app.zynta")) die("no app.zynta in current directory");
     (void)argc; (void)argv;
     say("compiling app.zynta to a native binary");
+    // The directory of the artifact belongs to the command: the user asked
+    // for a binary and not for a directory to create first. `novis build`
+    // creates the parent directories of the path it is given as well, but
+    // the project layout says the artifact lives in ./build, so the
+    // directory is created here where the contract lives.
+    std::error_code ec;
+    fs::create_directories("build", ec);
+    if (ec && !fs::exists("build")) {
+        die("cannot create the build directory: " + ec.message());
+    }
     // std::system() returns the wait status, not the exit code. Passing
     // that raw status on would report a failed build as a success.
     const int status = std::system("novis build app.zynta -o build/app");
     if (status == -1) {
         die("could not run 'novis build app.zynta -o build/app'");
     }
-    return exit_status_of(status);
+    const int rc = exit_status_of(status);
+    if (rc != 0) {
+        // The compiler's own diagnostic has already been printed by the
+        // child process, so the message here names what is missing rather
+        // than repeating it.
+        std::fprintf(stderr, "\033[1;31merror:\033[0m the build failed; build/app was not produced\n");
+        return rc;
+    }
+    // A successful exit is not proof of an artifact: the compiler can be
+    // swapped for another one, and the user is left with a project that
+    // has no binary. The command reports what it actually produced.
+    if (!fs::exists("build/app")) {
+        std::fprintf(stderr, "\033[1;31merror:\033[0m the build reported success but build/app was not produced\n");
+        return 1;
+    }
+    say("built build/app");
+    return 0;
 }
 
 int cmd_help() {
