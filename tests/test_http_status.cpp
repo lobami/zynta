@@ -255,7 +255,10 @@ void test_405_carries_an_allow_header() {
     RawClient c(srv.port());
     const std::string res = c.request(simple_request("POST", "/items"));
     // RFC 9110 §15.5.6: a 405 has to name the methods that are allowed.
-    assert(header_of(res, "Allow") == "GET");
+    // HEAD is one of them: the path answers a HEAD request with the
+    // headers of its GET (RFC 9110 §9.3.2), so a client that reads the
+    // Allow header has to be told that HEAD works here too.
+    assert(header_of(res, "Allow") == "GET, HEAD");
 }
 
 void test_allow_header_lists_every_allowed_method() {
@@ -266,7 +269,9 @@ void test_allow_header_lists_every_allowed_method() {
     const std::string allow = header_of(res, "Allow");
     // Exact match: a list with a stray or repeated entry ("GET,,DELETE",
     // "GET, GET") is malformed, and a substring check would not notice.
-    assert(allow == "GET, DELETE");
+    // HEAD sits next to GET because the path answers HEAD with the GET
+    // response, so HEAD is a supported method of the resource.
+    assert(allow == "GET, HEAD, DELETE");
 }
 
 void test_unknown_path_is_still_404() {

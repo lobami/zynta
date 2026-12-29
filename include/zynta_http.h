@@ -445,17 +445,19 @@ public:
         // only wants the headers (a health check, a cache validator, a
         // link checker) is not told that the resource does not exist.
         //
-        // The handler sees the request as it was sent (method "HEAD"),
-        // the way the common frameworks do it: the answer is the one
-        // the GET would have produced, minus the content. A handler
-        // that answers differently for HEAD than for GET therefore
-        // produces a different length, which is what RFC 9110 §9.3.2
-        // asks for ("the same header fields ... as it would have sent
-        // if the request method had been GET").
+        // The handler is given a GET request. RFC 9110 §9.3.2 asks for
+        // "the same header fields in response to a HEAD request as it
+        // would have sent if the request method had been GET", and a
+        // handler that branches on the method would otherwise answer
+        // the HEAD request differently from the GET it mirrors. The
+        // server strips the content afterwards, so the handler does not
+        // have to know that the client asked for the headers only.
         if (req.method == "HEAD") {
             for (const auto& r : routes_) {
                 if (r.method == "GET" && r.path == req.path) {
-                    res = r.handler(req);
+                    Request get_req = req;
+                    get_req.method = "GET";
+                    res = r.handler(get_req);
                     return true;
                 }
             }
@@ -466,11 +468,23 @@ public:
         // client that only got the verb wrong (a POST to a read-only
         // collection is the usual case).
         std::vector<std::string> allowed;
+        bool has_get = false;
         for (const auto& r : routes_) {
             if (r.path != req.path) continue;
             if (std::find(allowed.begin(), allowed.end(), r.method) == allowed.end()) {
                 allowed.push_back(r.method);
             }
+            if (r.method == "GET") has_get = true;
+        }
+        // A path that answers GET also answers HEAD (RFC 9110 §9.3.2),
+        // so HEAD is one of the methods the target supports even when
+        // no HEAD route was registered. The Allow header has to name
+        // every method the target supports (RFC 9110 §15.5.6), or a
+        // client is told it may not use HEAD on a resource that answers
+        // it.
+        if (has_get && std::find(allowed.begin(), allowed.end(), "HEAD") == allowed.end()) {
+            const auto get_it = std::find(allowed.begin(), allowed.end(), "GET");
+            allowed.insert(get_it + 1, "HEAD");
         }
         if (!allowed.empty()) {
             std::string allow;
@@ -804,7 +818,10 @@ private:
         }
         req.method = request_line.substr(0, sp1);
         // The parsed method is authoritative: it is the token the rest
-        // of the server works with.
+        // of the server works with. It also settles what the raw bytes
+        // cannot: a method token that is not exactly "HEAD" -- another
+        // method, or a malformed one -- is not a HEAD request, so it is
+        // answered with content like any other request.
         head_request_ = (req.method == "HEAD");
         req.path = request_line.substr(sp1 + 1, sp2 - sp1 - 1);
         version = request_line.substr(sp2 + 1);
