@@ -76,6 +76,21 @@ if [[ "$got" != "null" ]]; then
     exit 1
 fi
 
+# HEAD /health: the headers of the GET response, without the content
+# (RFC 9110 §9.3.2). A client that only wants the headers has to get
+# the same status and the same length the GET would have reported.
+head_code="$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' -I http://127.0.0.1:8765/health)"
+if [[ "$head_code" != "200" ]]; then
+    echo "HEAD /health expected 200 got $head_code" >&2
+    exit 1
+fi
+head_len="$(curl -s --max-time 2 -I http://127.0.0.1:8765/health \
+    | grep -i '^content-length:' | tr -d '\r' | awk '{print $2}')"
+if [[ -z "$head_len" ]]; then
+    echo "HEAD /health did not report a content length" >&2
+    exit 1
+fi
+
 # 404
 got="$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:8765/missing)"
 if [[ "$got" != "404" ]]; then
@@ -135,6 +150,12 @@ fi
 #     reason phrase has to match the status code.
 "$CXX_BIN" -std=c++17 -O2 -Iinclude tests/test_http_status.cpp src/zynta_json.o -o /tmp/zynta_test_http_status
 /tmp/zynta_test_http_status
+
+# 4d3. HTTP HEAD support regression tests. A HEAD request has to be
+#      answered with the headers of the GET response of the same path
+#      and without its content (RFC 9110 §9.3.2).
+"$CXX_BIN" -std=c++17 -O2 -Iinclude tests/test_http_head.cpp src/zynta_json.o -o /tmp/zynta_test_http_head
+/tmp/zynta_test_http_head
 
 # 4e. Database binding tests. They cover the error contract of the DB
 # layer: a failing statement must leave a readable error message instead
@@ -213,6 +234,22 @@ TOML
     got="$(curl -s --max-time 2 http://127.0.0.1:18921/ || true)"
     if [[ "$got" != *'"ok":true'* ]]; then
         echo "zynta dev did not serve on the zynta.toml port 18921: $got" >&2
+        cat /tmp/zynta_dev_config.log >&2
+        exit 1
+    fi
+    # A HEAD request against the app the dev server runs has to be
+    # answered with the headers of the GET response and without its
+    # content: the dev server is the novis runtime, and it serves the
+    # app through the same HTTP server as the C++ one.
+    head_code="$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' -I http://127.0.0.1:18921/ || true)"
+    if [[ "$head_code" != "200" ]]; then
+        echo "HEAD / on the dev server expected 200 got $head_code" >&2
+        cat /tmp/zynta_dev_config.log >&2
+        exit 1
+    fi
+    head_len="$(curl -s --max-time 2 -I http://127.0.0.1:18921/ | grep -i '^content-length:' | tr -d '\r' | awk '{print $2}')"
+    if [[ -z "$head_len" ]]; then
+        echo "HEAD / on the dev server did not report a content length" >&2
         cat /tmp/zynta_dev_config.log >&2
         exit 1
     fi
