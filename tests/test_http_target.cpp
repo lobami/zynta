@@ -379,6 +379,46 @@ void test_a_route_of_another_method_does_not_shadow_the_encoded_spelling() {
     assert(body_of(res).find("\"route\":\"post-encoded\"") != std::string::npos);
 }
 
+void test_an_encoded_slash_reaches_the_route_of_the_encoded_spelling() {
+    // An encoded slash ("%2F") is decoded like any other escape, so it
+    // names a path with a slash in it. A route registered with the
+    // encoded spelling of that path still has to answer, because the
+    // spelling the client sent is the fallback of the method.
+    std::shared_ptr<zynta::Server> srv = std::make_shared<zynta::Server>(0);
+    srv->router().add("GET", "/a%2Fb", named_route("encoded-slash"));
+    std::thread th([srv] { srv->run("127.0.0.1", 0); });
+    for (int i = 0; i < 200 && srv->bound_port() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(srv->bound_port() != 0);
+    const std::string res = RawClient(srv->bound_port()).request(
+        simple_request("GET", "/a%2Fb"));
+    srv->stop();
+    th.detach();
+    assert(status_of(res) == 200);
+    assert(body_of(res).find("\"route\":\"encoded-slash\"") != std::string::npos);
+}
+
+void test_an_encoded_slash_answers_the_decoded_spelling_when_both_exist() {
+    // When a path is registered with both spellings, the decoded one
+    // answers, whatever the order the routes were added in. This holds
+    // for an encoded slash as well.
+    std::shared_ptr<zynta::Server> srv = std::make_shared<zynta::Server>(0);
+    srv->router().add("GET", "/a%2Fb", named_route("encoded-slash"));
+    srv->router().add("GET", "/a/b", named_route("decoded-slash"));
+    std::thread th([srv] { srv->run("127.0.0.1", 0); });
+    for (int i = 0; i < 200 && srv->bound_port() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(srv->bound_port() != 0);
+    const std::string res = RawClient(srv->bound_port()).request(
+        simple_request("GET", "/a%2Fb"));
+    srv->stop();
+    th.detach();
+    assert(status_of(res) == 200);
+    assert(body_of(res).find("\"route\":\"decoded-slash\"") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -396,6 +436,8 @@ int main() {
     test_the_decoded_spelling_answers_when_it_was_registered_first();
     test_a_plain_path_is_not_changed();
     test_a_route_of_another_method_does_not_shadow_the_encoded_spelling();
+    test_an_encoded_slash_reaches_the_route_of_the_encoded_spelling();
+    test_an_encoded_slash_answers_the_decoded_spelling_when_both_exist();
     std::printf("http target tests ok\n");
     return 0;
 }
