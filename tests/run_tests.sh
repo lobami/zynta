@@ -475,6 +475,206 @@ SHIM
         cat /tmp/zynta_build_fail.log >&2
         exit 1
     fi
+
+    # 6h. A build that succeeds produces the artifact where the command
+    #      says it does, and says so. The stand-in below behaves like the
+    #      compiler: it writes the binary the command asked for.
+    mkdir -p "$PROJECT_DIR/buildshim_ok"
+    cat >"$PROJECT_DIR/buildshim_ok/novis" <<'SHIM'
+#!/bin/sh
+# The last argument is the output path the build command asked for.
+for last; do :; done
+mkdir -p "$(dirname "$last")"
+printf '#!/bin/sh\necho built-by-the-stand-in\n' >"$last"
+chmod +x "$last"
+SHIM
+    chmod +x "$PROJECT_DIR/buildshim_ok/novis"
+    rm -rf "$PROJECT_DIR/build"
+    set +e
+    ( cd "$PROJECT_DIR" && PATH="$PROJECT_DIR/buildshim_ok:$PATH" "$ROOT/bin/zynta" build ) \
+        >/tmp/zynta_build_ok.log 2>&1
+    build_status=$?
+    set -e
+    if [[ "$build_status" != 0 ]]; then
+        echo "zynta build should succeed when the compiler produces the artifact (got $build_status)" >&2
+        cat /tmp/zynta_build_ok.log >&2
+        exit 1
+    fi
+    if [[ ! -x "$PROJECT_DIR/build/app" ]]; then
+        echo "zynta build did not produce the artifact at build/app" >&2
+        cat /tmp/zynta_build_ok.log >&2
+        exit 1
+    fi
+    if ! grep -q "build/app" /tmp/zynta_build_ok.log; then
+        echo "zynta build did not report the artifact it produced:" >&2
+        cat /tmp/zynta_build_ok.log >&2
+        exit 1
+    fi
+
+    # 6i. A compiler that reports success without producing the binary is
+    #      not a successful build: the user would be left with a project
+    #      that has no binary and no error to look at.
+    mkdir -p "$PROJECT_DIR/buildshim_lie"
+    cat >"$PROJECT_DIR/buildshim_lie/novis" <<'SHIM'
+#!/bin/sh
+exit 0
+SHIM
+    chmod +x "$PROJECT_DIR/buildshim_lie/novis"
+    rm -rf "$PROJECT_DIR/build"
+    # A binary from an earlier build is planted: the command must not
+    # report success over an artifact it did not produce.
+    mkdir -p "$PROJECT_DIR/build"
+    printf '#!/bin/sh\necho stale\n' >"$PROJECT_DIR/build/app"
+    chmod +x "$PROJECT_DIR/build/app"
+    set +e
+    ( cd "$PROJECT_DIR" && PATH="$PROJECT_DIR/buildshim_lie:$PATH" "$ROOT/bin/zynta" build ) \
+        >/tmp/zynta_build_lie.log 2>&1
+    build_status=$?
+    set -e
+    if [[ "$build_status" == 0 ]]; then
+        echo "zynta build reported success although no artifact was produced" >&2
+        cat /tmp/zynta_build_lie.log >&2
+        exit 1
+    fi
+    if ! grep -q "build/app" /tmp/zynta_build_lie.log; then
+        echo "zynta build did not say which artifact was missing:" >&2
+        cat /tmp/zynta_build_lie.log >&2
+        exit 1
+    fi
+
+    # 6k. The build directory belongs to the command: the user asked for a
+    #      binary, not for a directory to create first. The stand-in below
+    #      writes the artifact where it is told to and does NOT create the
+    #      directory itself - so the build only succeeds when the command
+    #      created ./build before it called the compiler.
+    mkdir -p "$PROJECT_DIR/buildshim_nodir"
+    cat >"$PROJECT_DIR/buildshim_nodir/novis" <<'SHIM'
+#!/bin/sh
+for last; do :; done
+printf '#!/bin/sh\necho built-into-an-existing-directory\n' >"$last"
+chmod +x "$last"
+SHIM
+    chmod +x "$PROJECT_DIR/buildshim_nodir/novis"
+    rm -rf "$PROJECT_DIR/build"
+    set +e
+    ( cd "$PROJECT_DIR" && PATH="$PROJECT_DIR/buildshim_nodir:$PATH" "$ROOT/bin/zynta" build ) \
+        >/tmp/zynta_build_nodir.log 2>&1
+    build_status=$?
+    set -e
+    if [[ "$build_status" != 0 ]]; then
+        echo "zynta build did not create the build directory itself (got $build_status)" >&2
+        cat /tmp/zynta_build_nodir.log >&2
+        exit 1
+    fi
+    if [[ ! -x "$PROJECT_DIR/build/app" ]]; then
+        echo "zynta build did not produce the artifact in the directory it created" >&2
+        cat /tmp/zynta_build_nodir.log >&2
+        exit 1
+    fi
+
+    # 6l. A build that fails must not take the last working binary
+    #      with it. The command moved the earlier artifact aside before
+    #      building; when the build produces nothing, the earlier binary
+    #      has to be back in place.
+    rm -rf "$PROJECT_DIR/build"
+    mkdir -p "$PROJECT_DIR/build"
+    printf '#!/bin/sh\necho the-earlier-binary\n' >"$PROJECT_DIR/build/app"
+    chmod +x "$PROJECT_DIR/build/app"
+    set +e
+    ( cd "$PROJECT_DIR" && PATH="$PROJECT_DIR/buildshim:$PATH" "$ROOT/bin/zynta" build ) \
+        >/tmp/zynta_build_keep.log 2>&1
+    build_status=$?
+    set -e
+    if [[ "$build_status" != 3 ]]; then
+        echo "zynta build did not report the exit code of the compiler (expected 3, got $build_status)" >&2
+        cat /tmp/zynta_build_keep.log >&2
+        exit 1
+    fi
+    if [[ ! -x "$PROJECT_DIR/build/app" ]]; then
+        echo "a failed build destroyed the binary of the previous build" >&2
+        cat /tmp/zynta_build_keep.log >&2
+        exit 1
+    fi
+    kept_out="$("$PROJECT_DIR/build/app")"
+    if [[ "$kept_out" != "the-earlier-binary" ]]; then
+        echo "the binary kept over a failed build does not run correctly: $kept_out" >&2
+        exit 1
+    fi
+    if [[ -e "$PROJECT_DIR/build/.app.previous" ]]; then
+        echo "a failed build left its backup of the previous artifact behind" >&2
+        exit 1
+    fi
+
+    # 6m. An artifact the user cannot run is not the binary the command
+    #      promised. The stand-in below writes a file that is not a
+    #      program, and the command has to reject it.
+    mkdir -p "$PROJECT_DIR/buildshim_noexec"
+    cat >"$PROJECT_DIR/buildshim_noexec/novis" <<'SHIM'
+#!/bin/sh
+for last; do :; done
+mkdir -p "$(dirname "$last")"
+printf 'not a program\n' >"$last"
+SHIM
+    chmod +x "$PROJECT_DIR/buildshim_noexec/novis"
+    rm -rf "$PROJECT_DIR/build"
+    set +e
+    ( cd "$PROJECT_DIR" && PATH="$PROJECT_DIR/buildshim_noexec:$PATH" "$ROOT/bin/zynta" build ) \
+        >/tmp/zynta_build_noexec.log 2>&1
+    build_status=$?
+    set -e
+    if [[ "$build_status" == 0 ]]; then
+        echo "zynta build reported success although the artifact cannot be run" >&2
+        cat /tmp/zynta_build_noexec.log >&2
+        exit 1
+    fi
+    if ! grep -q "no executable at build/app" /tmp/zynta_build_noexec.log; then
+        echo "zynta build did not say that the artifact is not a program:" >&2
+        cat /tmp/zynta_build_noexec.log >&2
+        exit 1
+    fi
+    if [[ -e "$PROJECT_DIR/build/app" ]]; then
+        echo "zynta build left an artifact behind that cannot be run" >&2
+        exit 1
+    fi
+
+    # 6j. The whole chain with the real compiler: `zynta build` asks the
+    #      novis compiler for build/app, and the artifact has to be there
+    #      afterwards and has to run. The stand-ins above prove what the
+    #      command does with the compiler's answer; this case proves that
+    #      the answer the real compiler gives is used - a command that
+    #      dropped the -o would leave no artifact at all.
+    #      The app written above uses the zynta builtins, which the
+    #      native backend cannot compile, so a plain program is used
+    #      here and the zynta app is put back afterwards.
+    cp "$PROJECT_DIR/app.zynta" "$PROJECT_DIR/app.zynta.saved"
+    cat >"$PROJECT_DIR/app.zynta" <<'APP'
+print("built by the real compiler")
+APP
+    rm -rf "$PROJECT_DIR/build"
+    set +e
+    ( cd "$PROJECT_DIR" && PATH="$(dirname "$NOVIS_ABS"):$PATH" "$ROOT/bin/zynta" build ) \
+        >/tmp/zynta_build_real.log 2>&1
+    build_status=$?
+    set -e
+    if [[ "$build_status" != 0 ]]; then
+        echo "zynta build failed with the real compiler (got $build_status)" >&2
+        cat /tmp/zynta_build_real.log >&2
+        mv "$PROJECT_DIR/app.zynta.saved" "$PROJECT_DIR/app.zynta"
+        exit 1
+    fi
+    if [[ ! -x "$PROJECT_DIR/build/app" ]]; then
+        echo "zynta build did not produce an executable at build/app" >&2
+        cat /tmp/zynta_build_real.log >&2
+        mv "$PROJECT_DIR/app.zynta.saved" "$PROJECT_DIR/app.zynta"
+        exit 1
+    fi
+    real_out="$("$PROJECT_DIR/build/app")"
+    if [[ "$real_out" != *"built by the real compiler"* ]]; then
+        echo "the artifact produced by zynta build did not run as expected: $real_out" >&2
+        mv "$PROJECT_DIR/app.zynta.saved" "$PROJECT_DIR/app.zynta"
+        exit 1
+    fi
+    mv "$PROJECT_DIR/app.zynta.saved" "$PROJECT_DIR/app.zynta"
     rm -rf "$PROJECT_DIR"
     # Put the original cleanup back in place so the smoke-test servers are
     # still killed when the suite exits.
