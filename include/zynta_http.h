@@ -376,7 +376,7 @@ inline bool parse_content_length(const std::string& text, std::uint64_t& out) {
 struct Request {
     std::string method;     // "GET", "POST", ...
     std::string path;       // "/users/42" (percent-decoded)
-    std::string raw_path;   // the path exactly as it arrived on the wire
+    std::string raw_path;   // the path as it arrived (no query), before decoding
     std::string query;      // raw query string after '?'
     HeaderMap headers;      // field names are matched case-insensitively
     std::string body;
@@ -487,24 +487,15 @@ struct Route {
     Handler handler;
 };
 
-// Does the route answer this request? The path is matched in its
-// decoded form, because that is the spelling the route was registered
-// with. A route that was registered with the percent-encoded spelling
-// of the same path keeps working: the raw target is matched as well.
-inline bool route_path_matches(const std::string& route_path,
-                               const Request& req) {
-    if (route_path == req.path) return true;
-    return req.raw_path != req.path && route_path == req.raw_path;
-}
-
 class Router {
 public:
     void add(const std::string& method, const std::string& path, Handler h) {
         routes_.push_back({method, path, std::move(h)});
     }
     bool dispatch(const Request& req, Response& res) const {
+        const std::string path = addressed_path(req);
         for (const auto& r : routes_) {
-            if (r.method == req.method && route_path_matches(r.path, req)) {
+            if (r.method == req.method && r.path == path) {
                 res = r.handler(req);
                 return true;
             }
@@ -525,7 +516,7 @@ public:
         // have to know that the client asked for the headers only.
         if (req.method == "HEAD") {
             for (const auto& r : routes_) {
-                if (r.method == "GET" && route_path_matches(r.path, req)) {
+                if (r.method == "GET" && r.path == path) {
                     Request get_req = req;
                     get_req.method = "GET";
                     res = r.handler(get_req);
@@ -541,7 +532,7 @@ public:
         std::vector<std::string> allowed;
         bool has_get = false;
         for (const auto& r : routes_) {
-            if (!route_path_matches(r.path, req)) continue;
+            if (r.path != path) continue;
             if (std::find(allowed.begin(), allowed.end(), r.method) == allowed.end()) {
                 allowed.push_back(r.method);
             }
@@ -586,6 +577,28 @@ public:
     }
     std::size_t size() const { return routes_.size(); }
 private:
+    // The path of the resource the request names, in the spelling the
+    // routes are registered with.
+    //
+    // The decoded path is the ordinary spelling: a client that asks for
+    // "/hello%20world" means the resource "/hello world", so the
+    // decoded path is what a route is matched against.
+    //
+    // A route that was registered with the percent-encoded spelling of
+    // its path keeps answering too, but only when no route was
+    // registered with the decoded spelling. The decoded spelling wins,
+    // so a request never depends on the order the routes were added in.
+    std::string addressed_path(const Request& req) const {
+        for (const auto& r : routes_) {
+            if (r.path == req.path) return req.path;
+        }
+        if (!req.raw_path.empty() && req.raw_path != req.path) {
+            for (const auto& r : routes_) {
+                if (r.path == req.raw_path) return req.raw_path;
+            }
+        }
+        return req.path;
+    }
     std::vector<Route> routes_;
 };
 
