@@ -384,6 +384,30 @@ void test_a_traversal_an_encoded_slash_puts_there_is_refused() {
     assert(body_of(res).find("malformed request target") != std::string::npos);
 }
 
+// A traversal the client sent itself is not refused, even when an
+// encoded slash earlier in the path shifts the segments that follow it:
+// "/a%2Fb/../c" carries the ".." in the raw bytes, so decoding only
+// splits a segment and does not add a traversal.
+void test_a_traversal_the_client_sent_after_an_encoded_slash_is_not_refused() {
+    TestServer srv;
+    const std::string res = RawClient(srv.port()).request(
+        simple_request("GET", "/a%2Fb/../c"));
+    // No route is registered for that path, so it is a 404 -- but not a
+    // 400: the client sent the ".." itself.
+    assert(status_of(res) == 404);
+}
+
+// A traversal that an escape adds after an encoded slash is still
+// refused: "/a%2Fb/%2e%2e/c" has one ".." in the raw bytes and two
+// in the decoded path.
+void test_a_traversal_an_escape_adds_after_an_encoded_slash_is_refused() {
+    TestServer srv;
+    const std::string res = RawClient(srv.port()).request(
+        simple_request("GET", "/a%2Fb/%2e%2e/c"));
+    assert(status_of(res) == 400);
+    assert(body_of(res).find("malformed request target") != std::string::npos);
+}
+
 void test_a_plain_path_is_not_changed() {
     TestServer srv;
     // A path without an escape is handed to the handler as it arrived.
@@ -472,6 +496,8 @@ int main() {
     test_an_encoded_traversal_segment_is_refused();
     test_a_traversal_the_client_sent_is_not_refused();
     test_a_traversal_an_encoded_slash_puts_there_is_refused();
+    test_a_traversal_the_client_sent_after_an_encoded_slash_is_not_refused();
+    test_a_traversal_an_escape_adds_after_an_encoded_slash_is_refused();
     test_the_decoded_spelling_answers_whatever_the_order_is();
     test_the_decoded_spelling_answers_when_it_was_registered_first();
     test_a_plain_path_is_not_changed();

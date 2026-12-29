@@ -364,22 +364,28 @@ inline std::vector<std::string> split_path_segments(const std::string& path) {
 // client did not send itself. The caller answers 400.
 inline bool decoding_adds_a_traversal_segment(const std::string& raw_path,
                                               const std::string& decoded_path) {
-    // The segments of the two paths are compared pairwise. The raw path
-    // can have fewer segments than the decoded one: an encoded slash
-    // ("%2F") decodes into a slash, so it splits the segment it was in.
-    // A decoded segment that is a traversal is only a problem when the
-    // raw segment it came from was not the same traversal: a client
-    // that sent the ".." itself asked for it.
-    std::vector<std::string> raw_segments = split_path_segments(raw_path);
-    std::vector<std::string> decoded_segments = split_path_segments(decoded_path);
-    for (std::size_t i = 0; i < decoded_segments.size(); ++i) {
-        const std::string& decoded_segment = decoded_segments[i];
-        if (decoded_segment != "." && decoded_segment != "..") continue;
-        const std::string& raw_segment =
-            i < raw_segments.size() ? raw_segments[i] : std::string();
-        if (raw_segment != decoded_segment) return true;
+    // The segments are counted, not compared pairwise. Decoding can only
+    // add a segment, never remove one: an escape that decodes into a
+    // slash ("%2F") splits the segment it was in, and every other
+    // escape replaces bytes inside a segment. A raw segment that is a
+    // traversal stays one -- "." and ".." carry no escape -- so the
+    // number of traversal segments in the decoded path is the number
+    // the raw path had plus the number decoding added.
+    //
+    // A pairwise comparison would not do: an encoded slash shifts the
+    // segments that follow it, so the i-th decoded segment is not the
+    // i-th raw segment any more. "/a%2Fb/../c" carries a ".." the
+    // client sent itself, even though the ".." is the fourth decoded
+    // segment and the third raw one.
+    std::size_t raw_traversals = 0;
+    for (const std::string& segment : split_path_segments(raw_path)) {
+        if (segment == "." || segment == "..") ++raw_traversals;
     }
-    return false;
+    std::size_t decoded_traversals = 0;
+    for (const std::string& segment : split_path_segments(decoded_path)) {
+        if (segment == "." || segment == "..") ++decoded_traversals;
+    }
+    return decoded_traversals > raw_traversals;
 }
 
 // Whether the request that is being read is a HEAD request. The method
