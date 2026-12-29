@@ -542,6 +542,36 @@ SHIM
         exit 1
     fi
 
+    # 6k. The build directory belongs to the command: the user asked for a
+    #      binary, not for a directory to create first. The stand-in below
+    #      writes the artifact where it is told to and does NOT create the
+    #      directory itself - so the build only succeeds when the command
+    #      created ./build before it called the compiler.
+    mkdir -p "$PROJECT_DIR/buildshim_nodir"
+    cat >"$PROJECT_DIR/buildshim_nodir/novis" <<'SHIM'
+#!/bin/sh
+for last; do :; done
+printf '#!/bin/sh\necho built-into-an-existing-directory\n' >"$last"
+chmod +x "$last"
+SHIM
+    chmod +x "$PROJECT_DIR/buildshim_nodir/novis"
+    rm -rf "$PROJECT_DIR/build"
+    set +e
+    ( cd "$PROJECT_DIR" && PATH="$PROJECT_DIR/buildshim_nodir:$PATH" "$ROOT/bin/zynta" build ) \
+        >/tmp/zynta_build_nodir.log 2>&1
+    build_status=$?
+    set -e
+    if [[ "$build_status" != 0 ]]; then
+        echo "zynta build did not create the build directory itself (got $build_status)" >&2
+        cat /tmp/zynta_build_nodir.log >&2
+        exit 1
+    fi
+    if [[ ! -x "$PROJECT_DIR/build/app" ]]; then
+        echo "zynta build did not produce the artifact in the directory it created" >&2
+        cat /tmp/zynta_build_nodir.log >&2
+        exit 1
+    fi
+
     # 6j. The whole chain with the real compiler: `zynta build` asks the
     #      novis compiler for build/app, and the artifact has to be there
     #      afterwards and has to run. The stand-ins above prove what the

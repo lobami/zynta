@@ -304,6 +304,14 @@ int cmd_build(int argc, char** argv) {
     {
         std::error_code rm_ec;
         fs::remove("build/app", rm_ec);
+        // A removal that failed leaves the old binary in place, and the
+        // check below would report that stale artifact as the result of
+        // this build. The command stops here instead: a build that cannot
+        // clear the artifact it is about to replace must not claim it
+        // produced one.
+        if (rm_ec && fs::exists("build/app")) {
+            die("cannot remove the previous build/app: " + rm_ec.message());
+        }
     }
     // std::system() returns the wait status, not the exit code. Passing
     // that raw status on would report a failed build as a success.
