@@ -157,6 +157,13 @@ fi
 "$CXX_BIN" -std=c++17 -O2 -Iinclude tests/test_http_head.cpp src/zynta_json.o -o /tmp/zynta_test_http_head
 /tmp/zynta_test_http_head
 
+# 4d4. HTTP request-target decoding regression tests. A percent-encoded
+#      path has to reach the route that was registered with its literal
+#      spelling, the query string has to stay raw, and an escape that
+#      decodes to a control byte has to be refused.
+"$CXX_BIN" -std=c++17 -O2 -Iinclude tests/test_http_target.cpp src/zynta_json.o -o /tmp/zynta_test_http_target
+/tmp/zynta_test_http_target
+
 # 4e. Database binding tests. They cover the error contract of the DB
 # layer: a failing statement must leave a readable error message instead
 # of being reported as "no rows".
