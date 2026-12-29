@@ -493,7 +493,10 @@ public:
         routes_.push_back({method, path, std::move(h)});
     }
     bool dispatch(const Request& req, Response& res) const {
-        const std::string path = addressed_path(req);
+        // The spelling of the path a route is matched against is
+        // decided per method, not for the whole router: see
+        // spelling_for() below.
+        const std::string path = spelling_for(req, req.method);
         for (const auto& r : routes_) {
             if (r.method == req.method && r.path == path) {
                 res = r.handler(req);
@@ -515,8 +518,9 @@ public:
         // server strips the content afterwards, so the handler does not
         // have to know that the client asked for the headers only.
         if (req.method == "HEAD") {
+            const std::string get_path = spelling_for(req, "GET");
             for (const auto& r : routes_) {
-                if (r.method == "GET" && r.path == path) {
+                if (r.method == "GET" && r.path == get_path) {
                     Request get_req = req;
                     get_req.method = "GET";
                     res = r.handler(get_req);
@@ -531,12 +535,9 @@ public:
         // collection is the usual case).
         std::vector<std::string> allowed;
         bool has_get = false;
-        for (const auto& r : routes_) {
-            if (r.path != path) continue;
-            if (std::find(allowed.begin(), allowed.end(), r.method) == allowed.end()) {
-                allowed.push_back(r.method);
-            }
-            if (r.method == "GET") has_get = true;
+        for (const auto& m : answering_methods(req)) {
+            allowed.push_back(m);
+            if (m == "GET") has_get = true;
         }
         // A path that answers GET also answers HEAD (RFC 9110 §9.3.2),
         // so HEAD is one of the methods the target supports even when
@@ -577,8 +578,8 @@ public:
     }
     std::size_t size() const { return routes_.size(); }
 private:
-    // The path of the resource the request names, in the spelling the
-    // routes are registered with.
+    // The spelling of the path that the routes of the given method are
+    // matched against.
     //
     // The decoded path is the ordinary spelling: a client that asks for
     // "/hello%20world" means the resource "/hello world", so the
@@ -588,16 +589,41 @@ private:
     // its path keeps answering too, but only when no route was
     // registered with the decoded spelling. The decoded spelling wins,
     // so a request never depends on the order the routes were added in.
-    std::string addressed_path(const Request& req) const {
+    //
+    // The choice is made per method. A route registered with the
+    // encoded spelling has to stay reachable even when a route of
+    // another method uses the decoded spelling of the same path: the
+    // client that asks for the encoded spelling means the resource of
+    // that method, and a route of another method must not shadow it.
+    std::string spelling_for(const Request& req, const std::string& method) const {
         for (const auto& r : routes_) {
-            if (r.path == req.path) return req.path;
+            if (r.method == method && r.path == req.path) return req.path;
         }
         if (!req.raw_path.empty() && req.raw_path != req.path) {
             for (const auto& r : routes_) {
-                if (r.path == req.raw_path) return req.raw_path;
+                if (r.method == method && r.path == req.raw_path) return req.raw_path;
             }
         }
         return req.path;
+    }
+
+    // The methods that answer this request: the methods whose routes
+    // are registered with the spelling that request is matched against.
+    std::vector<std::string> answering_methods(const Request& req) const {
+        std::vector<std::string> methods;
+        for (const auto& r : routes_) {
+            if (std::find(methods.begin(), methods.end(), r.method) != methods.end()) {
+                continue;
+            }
+            const std::string spelling = spelling_for(req, r.method);
+            for (const auto& s : routes_) {
+                if (s.method == r.method && s.path == spelling) {
+                    methods.push_back(r.method);
+                    break;
+                }
+            }
+        }
+        return methods;
     }
     std::vector<Route> routes_;
 };

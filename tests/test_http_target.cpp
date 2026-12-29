@@ -357,6 +357,28 @@ void test_a_plain_path_is_not_changed() {
     assert(body_of(res).find("\"raw_path\":\"/only%20get\"") != std::string::npos);
 }
 
+void test_a_route_of_another_method_does_not_shadow_the_encoded_spelling() {
+    // A route registered with the percent-encoded spelling of its path
+    // has to stay reachable even when a route of another method uses
+    // the decoded spelling of the same path. The client that asks for
+    // the encoded spelling means the resource of that method, so the
+    // route of the other method must not shadow it.
+    std::shared_ptr<zynta::Server> srv = std::make_shared<zynta::Server>(0);
+    srv->router().add("GET", "/mixed path", named_route("get-decoded"));
+    srv->router().add("POST", "/mixed%20path", named_route("post-encoded"));
+    std::thread th([srv] { srv->run("127.0.0.1", 0); });
+    for (int i = 0; i < 200 && srv->bound_port() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(srv->bound_port() != 0);
+    const std::string res = RawClient(srv->bound_port()).request(
+        simple_request("POST", "/mixed%20path"));
+    srv->stop();
+    th.detach();
+    assert(status_of(res) == 200);
+    assert(body_of(res).find("\"route\":\"post-encoded\"") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -373,6 +395,7 @@ int main() {
     test_the_decoded_spelling_answers_whatever_the_order_is();
     test_the_decoded_spelling_answers_when_it_was_registered_first();
     test_a_plain_path_is_not_changed();
+    test_a_route_of_another_method_does_not_shadow_the_encoded_spelling();
     std::printf("http target tests ok\n");
     return 0;
 }
