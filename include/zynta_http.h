@@ -271,6 +271,66 @@ inline bool is_token(const std::string& s) {
     return true;
 }
 
+// The value of a hexadecimal digit, or -1 if the byte is not one.
+inline int hex_digit_value(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+// Percent-decode the path part of a request target (RFC 3986 §2.1).
+//
+// A percent-encoded path has to reach the route it names: a client that
+// asks for "/hello%20world" means the resource "/hello world", and a
+// server that matches the raw bytes would answer 404 for a resource
+// that exists. The same holds for a non-ASCII name that the client
+// encoded ("/users/Jos%C3%A9" is the path "/users/José").
+//
+// Two rules keep this from being a licence to send anything:
+//
+//  * An escape that is not a valid "%HH" sequence is left alone. A
+//    client that sends a bare "%" (or "%zz") gets the path it sent
+//    today, instead of a new error status.
+//  * A decoded byte that is a control character is refused. The
+//    request target may not carry control characters (RFC 9112 §3.2),
+//    and decoding happens after that check on the raw bytes, so "%00"
+//    would smuggle a NUL into the path. The caller answers 400.
+//
+// A decoded space (0x20) is allowed: it is the most common escape and
+// it is not a control character.
+inline bool percent_decode_path(const std::string& in, std::string& out) {
+    out.clear();
+    out.reserve(in.size());
+    for (std::size_t i = 0; i < in.size(); ++i) {
+        const char c = in[i];
+        if (c != '%') {
+            out.push_back(c);
+            continue;
+        }
+        if (i + 2 >= in.size()) {
+            // A truncated escape ("%2" at the end of the target).
+            out.push_back(c);
+            continue;
+        }
+        const int hi = hex_digit_value(in[i + 1]);
+        const int lo = hex_digit_value(in[i + 2]);
+        if (hi < 0 || lo < 0) {
+            // Not a valid escape: keep the byte as it arrived.
+            out.push_back(c);
+            continue;
+        }
+        const unsigned char byte =
+            static_cast<unsigned char>(hi * 16 + lo);
+        if (byte < 0x20 || byte == 0x7F) {
+            return false;
+        }
+        out.push_back(static_cast<char>(byte));
+        i += 2;
+    }
+    return true;
+}
+
 // Whether the request that is being read is a HEAD request. The method
 // is the first token of the request line, so it can be recognised from
 // the bytes that have arrived so far -- which matters because a HEAD
@@ -315,7 +375,8 @@ inline bool parse_content_length(const std::string& text, std::uint64_t& out) {
 
 struct Request {
     std::string method;     // "GET", "POST", ...
-    std::string path;       // "/users/42"
+    std::string path;       // "/users/42" (percent-decoded)
+    std::string raw_path;   // the path as it arrived (no query), before decoding
     std::string query;      // raw query string after '?'
     HeaderMap headers;      // field names are matched case-insensitively
     std::string body;
@@ -432,8 +493,9 @@ public:
         routes_.push_back({method, path, std::move(h)});
     }
     bool dispatch(const Request& req, Response& res) const {
+        const std::string path = addressed_path(req);
         for (const auto& r : routes_) {
-            if (r.method == req.method && r.path == req.path) {
+            if (r.method == req.method && r.path == path) {
                 res = r.handler(req);
                 return true;
             }
@@ -454,7 +516,7 @@ public:
         // have to know that the client asked for the headers only.
         if (req.method == "HEAD") {
             for (const auto& r : routes_) {
-                if (r.method == "GET" && r.path == req.path) {
+                if (r.method == "GET" && r.path == path) {
                     Request get_req = req;
                     get_req.method = "GET";
                     res = r.handler(get_req);
@@ -470,7 +532,7 @@ public:
         std::vector<std::string> allowed;
         bool has_get = false;
         for (const auto& r : routes_) {
-            if (r.path != req.path) continue;
+            if (r.path != path) continue;
             if (std::find(allowed.begin(), allowed.end(), r.method) == allowed.end()) {
                 allowed.push_back(r.method);
             }
@@ -515,6 +577,28 @@ public:
     }
     std::size_t size() const { return routes_.size(); }
 private:
+    // The path of the resource the request names, in the spelling the
+    // routes are registered with.
+    //
+    // The decoded path is the ordinary spelling: a client that asks for
+    // "/hello%20world" means the resource "/hello world", so the
+    // decoded path is what a route is matched against.
+    //
+    // A route that was registered with the percent-encoded spelling of
+    // its path keeps answering too, but only when no route was
+    // registered with the decoded spelling. The decoded spelling wins,
+    // so a request never depends on the order the routes were added in.
+    std::string addressed_path(const Request& req) const {
+        for (const auto& r : routes_) {
+            if (r.path == req.path) return req.path;
+        }
+        if (!req.raw_path.empty() && req.raw_path != req.path) {
+            for (const auto& r : routes_) {
+                if (r.path == req.raw_path) return req.raw_path;
+            }
+        }
+        return req.path;
+    }
     std::vector<Route> routes_;
 };
 
@@ -940,6 +1024,18 @@ private:
             req.query = req.path.substr(q + 1);
             req.path = req.path.substr(0, q);
         }
+        // The query string stays raw: the handler gets it exactly as it
+        // arrived. The path is percent-decoded, so that the route that
+        // was registered with its literal spelling is the route the
+        // request names ("/hello%20world" reaches "/hello world").
+        // The path as it arrived stays available in raw_path.
+        req.raw_path = req.path;
+        std::string decoded_path;
+        if (!percent_decode_path(req.path, decoded_path)) {
+            fail(cfd, 400, "malformed request target");
+            return;
+        }
+        req.path = decoded_path;
 
         // A HTTP/1.1 request must carry exactly one Host field
         // (RFC 9112 §3.2).
