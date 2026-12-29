@@ -194,6 +194,17 @@ public:
         server_->router().add("GET", "/boom", [](const zynta::Request&) -> zynta::Response {
             throw std::runtime_error("handler failed");
         });
+        // A handler that branches on the method. RFC 9110 §9.3.2 asks
+        // for "the same header fields in response to a HEAD request as
+        // it would have sent if the request method had been GET", so
+        // the handler has to be asked the way the GET asks it.
+        server_->router().add("GET", "/method", [](const zynta::Request& req) {
+            zynta::Response r;
+            r.status = 200;
+            r.headers["Content-Type"] = "text/plain";
+            r.body = (req.method == "GET") ? "get answer" : "other answer";
+            return r;
+        });
 
         std::shared_ptr<zynta::Server> srv = server_;
         thread_ = std::thread([srv] { srv->run("127.0.0.1", 0); });
@@ -289,6 +300,43 @@ void test_head_on_a_path_without_get_is_405_with_allow() {
     assert(body_of(head).empty());
 }
 
+void test_the_allow_header_names_head_for_a_path_that_answers_get() {
+    TestServer srv;
+    // RFC 9110 §15.5.6: the Allow header of a 405 has to name every
+    // method the target resource supports. The path answers a HEAD
+    // request with the headers of its GET (RFC 9110 §9.3.2), so HEAD
+    // is a supported method even though no HEAD route was registered.
+    const std::string res = RawClient(srv.port()).request(simple_request("POST", "/items"));
+    assert(status_of(res) == 405);
+    assert(header_of(res, "Allow") == "GET, HEAD");
+}
+
+void test_the_allow_header_names_head_next_to_get() {
+    TestServer srv;
+    // A path that answers more than one method: HEAD is listed next to
+    // the GET it mirrors, the other methods keep their own order.
+    const std::string res = RawClient(srv.port()).request(simple_request("DELETE", "/both"));
+    assert(status_of(res) == 405);
+    assert(header_of(res, "Allow") == "GET, HEAD, POST");
+}
+
+void test_head_is_answered_by_the_get_handler_of_the_path() {
+    TestServer srv;
+    const std::string get = RawClient(srv.port()).request(simple_request("GET", "/method"));
+    const std::string head = RawClient(srv.port()).request(simple_request("HEAD", "/method"));
+    // The handler branches on the method, so it can tell a HEAD request
+    // from a GET one. RFC 9110 §9.3.2 wants the answer to the HEAD
+    // request to carry the header fields the GET would have sent, so
+    // the handler has to be asked the way the GET asks it.
+    assert(status_of(head) == 200);
+    assert(header_of(get, "Content-Length") == "10");
+    assert(header_of(head, "Content-Length") == header_of(get, "Content-Length"));
+    assert(head_of(head) == head_of(get));
+    // The content is left out, but the headers are the ones the GET
+    // carries.
+    assert(body_of(head).empty());
+}
+
 void test_a_broken_head_request_is_answered_without_content() {
     TestServer srv;
     // A HEAD request without a Host header: the request is refused
@@ -381,6 +429,9 @@ int main() {
     test_get_still_returns_the_content();
     test_head_on_an_unknown_path_is_404_without_content();
     test_head_on_a_path_without_get_is_405_with_allow();
+    test_the_allow_header_names_head_for_a_path_that_answers_get();
+    test_the_allow_header_names_head_next_to_get();
+    test_head_is_answered_by_the_get_handler_of_the_path();
     test_a_broken_head_request_is_answered_without_content();
     test_a_method_that_only_looks_like_head_is_not_a_head_request();
     test_head_on_a_path_with_get_and_post_is_answered_by_get();
