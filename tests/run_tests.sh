@@ -521,6 +521,11 @@ exit 0
 SHIM
     chmod +x "$PROJECT_DIR/buildshim_lie/novis"
     rm -rf "$PROJECT_DIR/build"
+    # A binary from an earlier build is planted: the command must not
+    # report success over an artifact it did not produce.
+    mkdir -p "$PROJECT_DIR/build"
+    printf '#!/bin/sh\necho stale\n' >"$PROJECT_DIR/build/app"
+    chmod +x "$PROJECT_DIR/build/app"
     set +e
     ( cd "$PROJECT_DIR" && PATH="$PROJECT_DIR/buildshim_lie:$PATH" "$ROOT/bin/zynta" build ) \
         >/tmp/zynta_build_lie.log 2>&1

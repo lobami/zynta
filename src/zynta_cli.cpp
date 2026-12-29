@@ -296,6 +296,15 @@ int cmd_build(int argc, char** argv) {
     if (ec && !fs::exists("build")) {
         die("cannot create the build directory: " + ec.message());
     }
+    // An artifact from an earlier build is removed before the new one
+    // starts. Otherwise a build that fails leaves the old binary in
+    // place, and the user cannot tell a stale artifact from a fresh
+    // one - the command would report success over a binary that does
+    // not contain the current source.
+    {
+        std::error_code rm_ec;
+        fs::remove("build/app", rm_ec);
+    }
     // std::system() returns the wait status, not the exit code. Passing
     // that raw status on would report a failed build as a success.
     const int status = std::system("novis build app.zynta -o build/app");
