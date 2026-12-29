@@ -480,6 +480,44 @@ void test_an_encoded_slash_answers_the_decoded_spelling_when_both_exist() {
     assert(body_of(res).find("\"route\":\"decoded-slash\"") != std::string::npos);
 }
 
+void test_an_escape_is_matched_whatever_the_case_of_its_hex_digits() {
+    // The hexadecimal digits of a percent-encoded octet are case
+    // insensitive (RFC 3986 2.1): "%2F" and "%2f" are the same
+    // escape, so they name the same resource. A route registered with
+    // one spelling has to answer a request that uses the other.
+    std::shared_ptr<zynta::Server> srv = std::make_shared<zynta::Server>(0);
+    srv->router().add("GET", "/a%2fb", named_route("lower-hex"));
+    std::thread th([srv] { srv->run("127.0.0.1", 0); });
+    for (int i = 0; i < 200 && srv->bound_port() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(srv->bound_port() != 0);
+    const std::string res = RawClient(srv->bound_port()).request(
+        simple_request("GET", "/a%2Fb"));
+    srv->stop();
+    th.detach();
+    assert(status_of(res) == 200);
+    assert(body_of(res).find("\"route\":\"lower-hex\"") != std::string::npos);
+}
+
+void test_an_escape_is_matched_whatever_the_case_of_the_hex_digits_of_the_request() {
+    // The other direction: the route is registered with the upper case
+    // spelling and the client sends the lower case one.
+    std::shared_ptr<zynta::Server> srv = std::make_shared<zynta::Server>(0);
+    srv->router().add("GET", "/a%2Fb", named_route("upper-hex"));
+    std::thread th([srv] { srv->run("127.0.0.1", 0); });
+    for (int i = 0; i < 200 && srv->bound_port() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(srv->bound_port() != 0);
+    const std::string res = RawClient(srv->bound_port()).request(
+        simple_request("GET", "/a%2fb"));
+    srv->stop();
+    th.detach();
+    assert(status_of(res) == 200);
+    assert(body_of(res).find("\"route\":\"upper-hex\"") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -504,6 +542,8 @@ int main() {
     test_a_route_of_another_method_does_not_shadow_the_encoded_spelling();
     test_an_encoded_slash_reaches_the_route_of_the_encoded_spelling();
     test_an_encoded_slash_answers_the_decoded_spelling_when_both_exist();
+    test_an_escape_is_matched_whatever_the_case_of_its_hex_digits();
+    test_an_escape_is_matched_whatever_the_case_of_the_hex_digits_of_the_request();
     std::printf("http target tests ok\n");
     return 0;
 }

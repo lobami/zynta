@@ -279,6 +279,43 @@ inline int hex_digit_value(char c) {
     return -1;
 }
 
+// Whether two spellings of a path name the same escape sequence.
+//
+// The hexadecimal digits of a percent-encoded octet are case
+// insensitive (RFC 3986 §2.1): "%2F" and "%2f" are the same escape, so
+// they name the same resource. A route registered with one spelling has
+// to answer a request that uses the other.
+inline bool same_escape_spelling(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (a[i] == '%' && b[i] == '%' && i + 2 < a.size()) {
+            const int a_hi = hex_digit_value(a[i + 1]);
+            const int a_lo = hex_digit_value(a[i + 2]);
+            const int b_hi = hex_digit_value(b[i + 1]);
+            const int b_lo = hex_digit_value(b[i + 2]);
+            if (a_hi >= 0 && a_lo >= 0 && b_hi >= 0 && b_lo >= 0) {
+                if (a_hi != b_hi || a_lo != b_lo) return false;
+                i += 2;
+                continue;
+            }
+        }
+        if (a[i] != b[i]) return false;
+    }
+    return true;
+}
+
+// Whether a route registered with the given path answers a request
+// whose path is spelled the given way.
+//
+// The hexadecimal digits of a percent-encoded octet are case
+// insensitive (RFC 3986 §2.1): "%2F" and "%2f" are the same escape, so
+// they name the same resource. A route registered with one spelling has
+// to answer a request that uses the other.
+inline bool route_path_matches(const std::string& route_path,
+                               const std::string& spelling) {
+    return route_path == spelling || same_escape_spelling(route_path, spelling);
+}
+
 // Percent-decode the path part of a request target (RFC 3986 §2.1).
 //
 // A percent-encoded path has to reach the route it names: a client that
@@ -555,7 +592,7 @@ public:
         // spelling_for() below.
         const std::string path = spelling_for(req, req.method);
         for (const auto& r : routes_) {
-            if (r.method == req.method && r.path == path) {
+            if (r.method == req.method && route_path_matches(r.path, path)) {
                 res = r.handler(req);
                 return true;
             }
@@ -577,7 +614,7 @@ public:
         if (req.method == "HEAD") {
             const std::string get_path = spelling_for(req, "GET");
             for (const auto& r : routes_) {
-                if (r.method == "GET" && r.path == get_path) {
+                if (r.method == "GET" && route_path_matches(r.path, get_path)) {
                     Request get_req = req;
                     get_req.method = "GET";
                     res = r.handler(get_req);
@@ -654,11 +691,11 @@ private:
     // that method, and a route of another method must not shadow it.
     std::string spelling_for(const Request& req, const std::string& method) const {
         for (const auto& r : routes_) {
-            if (r.method == method && r.path == req.path) return req.path;
+            if (r.method == method && route_path_matches(r.path, req.path)) return req.path;
         }
         if (!req.raw_path.empty() && req.raw_path != req.path) {
             for (const auto& r : routes_) {
-                if (r.method == method && r.path == req.raw_path) return req.raw_path;
+                if (r.method == method && route_path_matches(r.path, req.raw_path)) return req.raw_path;
             }
         }
         return req.path;
@@ -674,7 +711,7 @@ private:
             }
             const std::string spelling = spelling_for(req, r.method);
             for (const auto& s : routes_) {
-                if (s.method == r.method && s.path == spelling) {
+                if (s.method == r.method && route_path_matches(s.path, spelling)) {
                     methods.push_back(r.method);
                     break;
                 }
