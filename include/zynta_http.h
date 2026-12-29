@@ -271,6 +271,33 @@ inline bool is_token(const std::string& s) {
     return true;
 }
 
+// Whether the request that is being read is a HEAD request. The method
+// is the first token of the request line, so it can be recognised from
+// the bytes that have arrived so far -- which matters because a HEAD
+// request must not be answered with content (RFC 9110 §9.3.2), not even
+// when the request is rejected.
+inline bool request_is_head(const std::string& raw) {
+    static const char kHead[] = "HEAD";
+    const std::size_t n = sizeof(kHead) - 1;
+    if (raw.size() < n) return false;
+    if (raw.compare(0, n, kHead) != 0) return false;
+    // "HEAD" has to be the whole method token: "HEADX" is a different
+    // method, not a HEAD request. The token ends at the separator (SP or
+    // HTAB) or at the end of the request line, so a request line that
+    // is malformed after the method ("HEAD" without a target) is still
+    // recognised as a HEAD request and answered without content.
+    //
+    // The separator has to have arrived before the method is called
+    // HEAD: the bytes that have arrived so far may still be the prefix
+    // of a longer token ("HEADX"), and a request that is refused before
+    // the token is complete must not be answered as if it were a HEAD
+    // request. Until the separator shows up the method is unknown, and
+    // an unknown method is not a HEAD request.
+    if (raw.size() == n) return false;
+    const char sep = raw[n];
+    return sep == ' ' || sep == '\t' || sep == '\r' || sep == '\n';
+}
+
 // A Content-Length value must be 1*DIGIT (RFC 9110 §8.6): no sign, no
 // whitespace, no other characters. Returns false for anything else.
 inline bool parse_content_length(const std::string& text, std::uint64_t& out) {
@@ -409,6 +436,28 @@ public:
             if (r.method == req.method && r.path == req.path) {
                 res = r.handler(req);
                 return true;
+            }
+        }
+        // A HEAD request is answered by the GET handler of the same path
+        // (RFC 9110 §9.3.2): "The HEAD method is identical to GET except
+        // that the server MUST NOT send content in the response." A
+        // server that supports GET SHOULD support HEAD, so a client that
+        // only wants the headers (a health check, a cache validator, a
+        // link checker) is not told that the resource does not exist.
+        //
+        // The handler sees the request as it was sent (method "HEAD"),
+        // the way the common frameworks do it: the answer is the one
+        // the GET would have produced, minus the content. A handler
+        // that answers differently for HEAD than for GET therefore
+        // produces a different length, which is what RFC 9110 §9.3.2
+        // asks for ("the same header fields ... as it would have sent
+        // if the request method had been GET").
+        if (req.method == "HEAD") {
+            for (const auto& r : routes_) {
+                if (r.method == "GET" && r.path == req.path) {
+                    res = r.handler(req);
+                    return true;
+                }
             }
         }
         // The path exists, but not for this method. RFC 9110 §15.5.6
@@ -623,6 +672,13 @@ public:
     }
 
 private:
+    // Whether the request that is being served is a HEAD request. A HEAD
+    // response carries no content (RFC 9110 §9.3.2), and that includes
+    // the body of an error response. Every request is served by exactly
+    // one worker thread, so a thread-local flag is enough to tell the
+    // error path (fail()) that the client asked for the headers only.
+    static inline thread_local bool head_request_ = false;
+
     // Read until "\r\n\r\n" then the Content-Length body. Single-shot
     // requests; we don't do chunked or HTTP keep-alive pipelining.
     //
@@ -660,6 +716,11 @@ private:
 
     void handle_client_request(int cfd) {
         configure_socket(cfd);
+        // Every request is served by exactly one worker thread, so the
+        // "is this a HEAD request?" fact can be kept in a thread-local
+        // flag: the error path (fail()) has to know it even when the
+        // request line was too broken to be parsed.
+        head_request_ = false;
 
         std::string raw;
         char buf[8192];
@@ -696,6 +757,11 @@ private:
                 return;
             }
             raw.append(buf, static_cast<std::size_t>(n));
+            // The method is the first token of the request line, so it
+            // is known as soon as the first bytes have arrived: a HEAD
+            // request that is refused before the request line is parsed
+            // is still answered without content.
+            head_request_ = request_is_head(raw);
         }
         if (head_end > kMaxHeadBytes) {
             fail(cfd, 431, "request head too large");
@@ -703,6 +769,11 @@ private:
         }
         std::string headers = raw.substr(0, head_end);
         std::string body = raw.substr(head_end + 4);
+        // The method is the first token of the request line, and the
+        // request line has arrived in full: a HEAD request is known
+        // before the line is parsed, so even a request line that turns
+        // out to be malformed is answered without content.
+        head_request_ = request_is_head(raw);
 
         // Parse request line: METHOD SP REQUEST-TARGET SP HTTP-VERSION
         //
@@ -732,6 +803,9 @@ private:
             return;
         }
         req.method = request_line.substr(0, sp1);
+        // The parsed method is authoritative: it is the token the rest
+        // of the server works with.
+        head_request_ = (req.method == "HEAD");
         req.path = request_line.substr(sp1 + 1, sp2 - sp1 - 1);
         version = request_line.substr(sp2 + 1);
         if (!is_token(req.method) || req.path.empty()) {
@@ -995,7 +1069,16 @@ private:
         }
         out << "Connection: close\r\n";
         out << "\r\n";
-        if (body_allowed) out << res.body;
+        // A HEAD response is the GET response without its content
+        // (RFC 9110 §9.3.2): "The server MUST NOT send content in the
+        // response to a HEAD request." The header fields stay, so the
+        // client sees the same Content-Length the GET would have
+        // carried, and only the bytes of the body are left out.
+        //
+        // The flag is used here and not req.method, so that the normal
+        // response and the error response agree on what a HEAD request
+        // is: one source of truth for both.
+        if (body_allowed && !head_request_) out << res.body;
         std::string raw_out = out.str();
         // The write has its own budget, and it starts now: a handler
         // that took a long time must still get its answer, while a peer
@@ -1021,7 +1104,11 @@ private:
         out << "Content-Type: " << res.headers["Content-Type"] << "\r\n";
         out << "Content-Length: " << res.body.size() << "\r\n";
         out << "Connection: close\r\n";
-        out << "\r\n" << res.body;
+        out << "\r\n";
+        // A HEAD request never gets content back (RFC 9110 §9.3.2), not
+        // even in an error response: the headers describe the error, the
+        // content is left out.
+        if (!head_request_) out << res.body;
         std::string raw_out = out.str();
         // The error response is small; the send timeout is enough to
         // bound the write when the peer does not read at all.
