@@ -90,7 +90,7 @@ if [[ "$got" != *'"name":"alice"'* ]] || [[ "$got" != *'"age":30'* ]]; then
 fi
 
 # A malformed JSON number must not be accepted silently: "01" is not a valid
-# RFC 8259 number, so the body parser rejects it and there is nothing to echo.
+# RFC 8259 number, so the body parser rejects it.
 # A body that claims to be JSON but cannot be parsed is a malformed request,
 # so the server answers 400 and says what is wrong with the body. It used to
 # swallow the parse error and answer 200 with a null body, so the client
