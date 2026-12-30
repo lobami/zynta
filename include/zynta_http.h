@@ -316,6 +316,35 @@ inline bool route_path_matches(const std::string& route_path,
     return route_path == spelling || same_escape_spelling(route_path, spelling);
 }
 
+// The spelling of a path that the routes of a method are matched
+// against.
+//
+// A request has two spellings of its path: the decoded one, which is
+// the name of the resource the client asked for, and the raw one, which
+// is the bytes that arrived. A route is matched against one of them
+// (see spelling_for() below), and the two are compared differently.
+//
+// The decoded spelling is compared byte for byte. It is the name of a
+// resource, so a percent sign in it is a percent sign of the name and
+// not the start of an escape: the paths "/a%2fb" and "/a/b" name two
+// different resources, and a request that names one of them must not
+// be answered by the route of the other.
+//
+// The raw spelling is compared escape by escape, so that the case of
+// the hexadecimal digits of an escape does not matter (RFC 3986 §2.1).
+struct Spelling {
+    std::string path;
+    bool raw;
+};
+
+// Whether a route registered with the given path answers a request
+// whose path is spelled the given way.
+inline bool spelling_matches(const std::string& route_path,
+                              const Spelling& spelling) {
+    if (spelling.raw) return route_path_matches(route_path, spelling.path);
+    return route_path == spelling.path;
+}
+
 // Percent-decode the path part of a request target (RFC 3986 §2.1).
 //
 // A percent-encoded path has to reach the route it names: a client that
@@ -590,9 +619,9 @@ public:
         // The spelling of the path a route is matched against is
         // decided per method, not for the whole router: see
         // spelling_for() below.
-        const std::string path = spelling_for(req, req.method);
+        const Spelling spelling = spelling_for(req, req.method);
         for (const auto& r : routes_) {
-            if (r.method == req.method && route_path_matches(r.path, path)) {
+            if (r.method == req.method && spelling_matches(r.path, spelling)) {
                 res = r.handler(req);
                 return true;
             }
@@ -612,9 +641,9 @@ public:
         // server strips the content afterwards, so the handler does not
         // have to know that the client asked for the headers only.
         if (req.method == "HEAD") {
-            const std::string get_path = spelling_for(req, "GET");
+            const Spelling get_spelling = spelling_for(req, "GET");
             for (const auto& r : routes_) {
-                if (r.method == "GET" && route_path_matches(r.path, get_path)) {
+                if (r.method == "GET" && spelling_matches(r.path, get_spelling)) {
                     Request get_req = req;
                     get_req.method = "GET";
                     res = r.handler(get_req);
@@ -689,16 +718,28 @@ private:
     // another method uses the decoded spelling of the same path: the
     // client that asks for the encoded spelling means the resource of
     // that method, and a route of another method must not shadow it.
-    std::string spelling_for(const Request& req, const std::string& method) const {
+    //
+    // The two spellings are compared differently, and the difference
+    // is what keeps a request from reaching the route of another
+    // resource. The decoded spelling is compared byte for byte, so
+    // that only the route that names the resource the client asked
+    // for answers it: a request for "/a%252fb" decodes to the path
+    // "/a%2fb", which is not the resource "/a/b" of the route
+    // "/a%2Fb". The raw spelling is compared escape by escape, so
+    // that the case of the hexadecimal digits of an escape does not
+    // matter.
+    Spelling spelling_for(const Request& req, const std::string& method) const {
         for (const auto& r : routes_) {
-            if (r.method == method && route_path_matches(r.path, req.path)) return req.path;
+            if (r.method == method && r.path == req.path) return Spelling{req.path, false};
         }
         if (!req.raw_path.empty() && req.raw_path != req.path) {
             for (const auto& r : routes_) {
-                if (r.method == method && route_path_matches(r.path, req.raw_path)) return req.raw_path;
+                if (r.method == method && route_path_matches(r.path, req.raw_path)) {
+                    return Spelling{req.raw_path, true};
+                }
             }
         }
-        return req.path;
+        return Spelling{req.path, false};
     }
 
     // The methods that answer this request: the methods whose routes
@@ -709,9 +750,9 @@ private:
             if (std::find(methods.begin(), methods.end(), r.method) != methods.end()) {
                 continue;
             }
-            const std::string spelling = spelling_for(req, r.method);
+            const Spelling spelling = spelling_for(req, r.method);
             for (const auto& s : routes_) {
-                if (s.method == r.method && route_path_matches(s.path, spelling)) {
+                if (s.method == r.method && spelling_matches(s.path, spelling)) {
                     methods.push_back(r.method);
                     break;
                 }

@@ -480,6 +480,55 @@ void test_an_encoded_slash_answers_the_decoded_spelling_when_both_exist() {
     assert(body_of(res).find("\"route\":\"decoded-slash\"") != std::string::npos);
 }
 
+// A request that is encoded twice names another resource.
+//
+// "/a%252fb" decodes to the path "/a%2fb": the percent sign of the
+// first escape is decoded into a percent sign, and the rest of the
+// target is the name of the resource. That name is not the resource
+// "/a/b" of the route "/a%2Fb", so the request must not be answered
+// by that route: a client that asks for one resource must not reach
+// the route of another one.
+void test_a_request_that_is_encoded_twice_reaches_no_other_route() {
+    std::shared_ptr<zynta::Server> srv = std::make_shared<zynta::Server>(0);
+    srv->router().add("GET", "/a%2Fb", named_route("encoded-slash"));
+    std::thread th([srv] { srv->run("127.0.0.1", 0); });
+    for (int i = 0; i < 200 && srv->bound_port() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(srv->bound_port() != 0);
+    const std::string res = RawClient(srv->bound_port()).request(
+        simple_request("GET", "/a%252fb"));
+    srv->stop();
+    th.detach();
+    assert(status_of(res) == 404);
+    assert(body_of(res).find("\"route\"") == std::string::npos);
+}
+
+// The Allow header of a 405 has to name every method that answers the
+// path, even when the routes of those methods were registered with
+// different spellings of it.
+//
+// The path "/mixed path" answers GET and the path "/mixed%20path"
+// answers POST: the two registrations name the same resource, and a
+// client that uses either spelling of it has to be told about both
+// methods.
+void test_the_allow_header_names_the_methods_of_both_spellings() {
+    std::shared_ptr<zynta::Server> srv = std::make_shared<zynta::Server>(0);
+    srv->router().add("GET", "/mixed path", named_route("get-decoded"));
+    srv->router().add("POST", "/mixed%20path", named_route("post-encoded"));
+    std::thread th([srv] { srv->run("127.0.0.1", 0); });
+    for (int i = 0; i < 200 && srv->bound_port() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(srv->bound_port() != 0);
+    const std::string res = RawClient(srv->bound_port()).request(
+        simple_request("PUT", "/mixed%20path"));
+    srv->stop();
+    th.detach();
+    assert(status_of(res) == 405);
+    assert(header_of(res, "Allow") == "GET, HEAD, POST");
+}
+
 void test_an_escape_is_matched_whatever_the_case_of_its_hex_digits() {
     // The hexadecimal digits of a percent-encoded octet are case
     // insensitive (RFC 3986 2.1): "%2F" and "%2f" are the same
@@ -542,6 +591,8 @@ int main() {
     test_a_route_of_another_method_does_not_shadow_the_encoded_spelling();
     test_an_encoded_slash_reaches_the_route_of_the_encoded_spelling();
     test_an_encoded_slash_answers_the_decoded_spelling_when_both_exist();
+    test_a_request_that_is_encoded_twice_reaches_no_other_route();
+    test_the_allow_header_names_the_methods_of_both_spellings();
     test_an_escape_is_matched_whatever_the_case_of_its_hex_digits();
     test_an_escape_is_matched_whatever_the_case_of_the_hex_digits_of_the_request();
     std::printf("http target tests ok\n");
