@@ -98,6 +98,20 @@ if [[ "$got" != "null" ]]; then
     exit 1
 fi
 
+# A body that spells a character outside the Basic Multilingual Plane with a
+# surrogate pair has to come back as the exact UTF-8 bytes of that character.
+# The parser used to encode the two halves on their own, so the answer held
+# two invalid three byte sequences (ED A0 BD ED B8 80) instead of the four
+# byte sequence F0 9F 98 80 that U+1F600 needs. The bytes that reached the
+# client were not valid UTF-8 at all.
+got="$(curl -s --max-time 2 -X POST -H 'Content-Type: application/json' \
+    -d '{"name":"\ud83d\ude00"}' http://127.0.0.1:8765/echo)"
+want='{"name":"'"$(printf '\xf0\x9f\x98\x80')"'"}'
+if [[ "$got" != "$want" ]]; then
+    echo "POST /echo with a surrogate pair returned wrong bytes: $got" >&2
+    exit 1
+fi
+
 # HEAD /health: the headers of the GET response, without the content
 # (RFC 9110 §9.3.2). A client that only wants the headers has to get
 # the same status and the same length the GET would have reported.
@@ -150,6 +164,14 @@ fi
 # 4b. JSON number-parsing regression tests (RFC 8259 number grammar)
 "$CXX_BIN" -std=c++17 -O2 -Iinclude tests/test_json_numbers.cpp src/zynta_json.o -o /tmp/zynta_test_json_numbers
 /tmp/zynta_test_json_numbers
+
+# 4b2. JSON unicode-escape regression tests (UTF-16 surrogate pairs).
+# A \\u escape spells a UTF-16 code unit, and a code point outside the
+# Basic Multilingual Plane needs two of them. The parser used to encode
+# every code unit on its own, so a pair came out as two invalid three byte
+# sequences instead of the four byte sequence the code point needs.
+"$CXX_BIN" -std=c++17 -O2 -Iinclude tests/test_json_unicode.cpp src/zynta_json.o -o /tmp/zynta_test_json_unicode
+/tmp/zynta_test_json_unicode
 
 # 4c. The same number tests against the classic-locale fallback converter.
 # On toolchains that provide the floating point std::from_chars overloads the

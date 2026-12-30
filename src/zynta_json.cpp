@@ -183,6 +183,60 @@ struct Parser {
 
     bool eof() const { return pos >= len; }
 
+    // A UTF-16 surrogate half on its own has no UTF-8 encoding. RFC 8259
+    // lets a document spell one out ("\\ud83d" alone), but a byte string
+    // cannot hold it, so an unpaired surrogate is replaced by U+FFFD
+    // (EF BF BD) instead of being encoded into the invalid three byte
+    // sequence ED A0 BD. Producers like JavaScript's JSON.stringify and
+    // Python's json.dumps do emit lone surrogates, so the document stays
+    // parseable and only the broken code point is substituted.
+    static const unsigned kReplacementChar = 0xFFFD;
+
+    static bool is_high_surrogate(unsigned cp) {
+        return cp >= 0xD800 && cp <= 0xDBFF;
+    }
+    static bool is_low_surrogate(unsigned cp) {
+        return cp >= 0xDC00 && cp <= 0xDFFF;
+    }
+
+    // Appends one code point to `s` as UTF-8. The code point has to be a
+    // legal scalar value: a surrogate half is not one, so the caller has
+    // to resolve it before it gets here.
+    static void append_utf8(std::string& s, unsigned cp) {
+        if (cp < 0x80) {
+            s += (char)cp;
+        } else if (cp < 0x800) {
+            s += (char)(0xC0 | (cp >> 6));
+            s += (char)(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            s += (char)(0xE0 | (cp >> 12));
+            s += (char)(0x80 | ((cp >> 6) & 0x3F));
+            s += (char)(0x80 | (cp & 0x3F));
+        } else {
+            s += (char)(0xF0 | (cp >> 18));
+            s += (char)(0x80 | ((cp >> 12) & 0x3F));
+            s += (char)(0x80 | ((cp >> 6) & 0x3F));
+            s += (char)(0x80 | (cp & 0x3F));
+        }
+    }
+
+    // Reads the four hex digits of a \\u escape at the current position and
+    // returns the code unit they spell.
+    unsigned read_hex4() {
+        if (pos + 4 > len) fail("bad \\u escape");
+        unsigned cp = 0;
+        for (int i = 0; i < 4; ++i) {
+            char h = data[pos + i];
+            cp <<= 4;
+            if (h >= '0' && h <= '9') cp |= (h - '0');
+            else if (h >= 'a' && h <= 'f') cp |= (h - 'a' + 10);
+            else if (h >= 'A' && h <= 'F') cp |= (h - 'A' + 10);
+            else fail("bad hex digit in \\u escape");
+        }
+        pos += 4;
+        return cp;
+    }
+
     // RFC 8259 numbers use exactly the ASCII digits '0'..'9'. Deliberately
     // not std::isdigit, which honours the active C locale.
     static bool is_digit(char c) { return c >= '0' && c <= '9'; }
@@ -294,28 +348,45 @@ struct Parser {
                     case 'r':  s += '\r'; break;
                     case 't':  s += '\t'; break;
                     case 'u': {
-                        if (pos + 4 > len) fail("bad \\u escape");
-                        unsigned cp = 0;
-                        for (int i = 0; i < 4; ++i) {
-                            char h = data[pos + i];
-                            cp <<= 4;
-                            if (h >= '0' && h <= '9') cp |= (h - '0');
-                            else if (h >= 'a' && h <= 'f') cp |= (h - 'a' + 10);
-                            else if (h >= 'A' && h <= 'F') cp |= (h - 'A' + 10);
-                            else fail("bad hex digit in \\u escape");
+                        // A \\u escape spells a UTF-16 code unit. A code
+                        // point outside the Basic Multilingual Plane needs
+                        // two of them: a high surrogate followed by a low
+                        // surrogate. The pair is one code point and has to
+                        // be encoded as one four byte UTF-8 sequence.
+                        unsigned cp = read_hex4();
+                        if (is_high_surrogate(cp)) {
+                            // Look ahead for the low surrogate. The
+                            // backslash and the 'u' have to follow right
+                            // away, with nothing in between.
+                            if (pos + 2 <= len && data[pos] == '\\' &&
+                                data[pos + 1] == 'u') {
+                                const std::size_t esc_pos = pos;
+                                pos += 2;
+                                unsigned lo = read_hex4();
+                                if (is_low_surrogate(lo)) {
+                                    // The two halves describe one code
+                                    // point: 0x10000 + (high - 0xD800) * 0x400
+                                    // + (low - 0xDC00).
+                                    cp = 0x10000u +
+                                          ((cp - 0xD800u) << 10) +
+                                          (lo - 0xDC00u);
+                                } else {
+                                    // The high surrogate was not followed by
+                                    // a low one, so neither half is usable.
+                                    // Put the second escape back and let the
+                                    // loop read it again on its own.
+                                    pos = esc_pos;
+                                    cp = kReplacementChar;
+                                }
+                            } else {
+                                cp = kReplacementChar;
+                            }
+                        } else if (is_low_surrogate(cp)) {
+                            // A low surrogate without a high one in front of
+                            // it stands for no code point at all.
+                            cp = kReplacementChar;
                         }
-                        pos += 4;
-                        // Naive UTF-8 encode (BMP only).
-                        if (cp < 0x80) {
-                            s += (char)cp;
-                        } else if (cp < 0x800) {
-                            s += (char)(0xC0 | (cp >> 6));
-                            s += (char)(0x80 | (cp & 0x3F));
-                        } else {
-                            s += (char)(0xE0 | (cp >> 12));
-                            s += (char)(0x80 | ((cp >> 6) & 0x3F));
-                            s += (char)(0x80 | (cp & 0x3F));
-                        }
+                        append_utf8(s, cp);
                         break;
                     }
                     default: fail("unknown escape");
