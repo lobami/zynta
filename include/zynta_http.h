@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -243,6 +244,74 @@ inline std::string http_media_type(const std::string& content_type) {
     return ascii_lower(type);
 }
 
+// Replace every byte sequence that is not valid UTF-8 with U+FFFD.
+//
+// The JSON parser quotes the offending token in its error message, so
+// that message can carry raw bytes the client sent. A response body is
+// JSON text, and JSON text is UTF-8 (RFC 8259 section 8.1): a body
+// with a stray byte in it is not JSON at all, so a client that decodes
+// the answer as UTF-8 would fail on the error it was sent. A byte that
+// is not part of a valid sequence is replaced by the replacement
+// character, the same way the parser replaces an unpaired surrogate.
+inline std::string utf8_sanitize(const std::string& s) {
+    static const char kReplacement[] = "\xEF\xBF\xBD";
+    std::string out;
+    out.reserve(s.size());
+    std::size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        // How many bytes the sequence claims, and the range the first
+        // byte may not exceed for that length (RFC 3629 section 3): the
+        // ranges rule out the overlong forms, so a sequence that is
+        // only "not too long" but not the shortest form is rejected
+        // too.
+        std::size_t need = 0;
+        unsigned char lo = 0x80, hi = 0xBF;
+        if (c < 0x80) {
+            out += static_cast<char>(c);
+            ++i;
+            continue;
+        } else if (c >= 0xC2 && c <= 0xDF) {
+            need = 2;
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            need = 3;
+            // The second byte of a three byte sequence is narrower: it
+            // may not be a continuation byte that would make the
+            // sequence overlong (E0 80..9F), and it may not be a UTF-16
+            // surrogate half (ED A0..BF), which has no UTF-8 encoding.
+            if (c == 0xE0) lo = 0xA0;
+            if (c == 0xED) hi = 0x9F;
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            need = 4;
+            if (c == 0xF0) lo = 0x90;   // no overlong four byte form
+            if (c == 0xF4) hi = 0x8F;   // no code point above U+10FFFF
+        } else {
+            out += kReplacement;
+            ++i;
+            continue;
+        }
+        if (i + need > s.size()) {
+            out += kReplacement;
+            ++i;
+            continue;
+        }
+        bool ok = true;
+        for (std::size_t k = 1; k < need; ++k) {
+            const unsigned char cc = static_cast<unsigned char>(s[i + k]);
+            const unsigned char clo = (k == 1) ? lo : 0x80;
+            const unsigned char chi = (k == 1) ? hi : 0xBF;
+            if (cc < clo || cc > chi) { ok = false; break; }
+        }
+        if (!ok) {
+            out += kReplacement;
+            ++i;
+            continue;
+        }
+        out.append(s, i, need);
+        i += need;
+    }
+    return out;
+}
 // Trim the optional whitespace (OWS) around a field value (RFC 9110 §5.5).
 inline std::string trim_ows(const std::string& s) {
     std::size_t b = s.find_first_not_of(" \t");
@@ -1292,8 +1361,30 @@ private:
                                  (media.size() > 5 &&
                                   media.compare(media.size() - 5, 5, "+json") == 0);
             if (is_json) {
-                try { req.json_body = json_parse(req.body); }
-                catch (...) { req.json_body = Value::make_null(); }
+                // A body that claims to be JSON but cannot be parsed is a
+                // malformed request, not an empty one. Swallowing the
+                // parse error and handing the handler a null body made
+                // the server answer 200 to a request whose body was
+                // broken: the handler ran on data the client never sent
+                // and the client never learned that its body was wrong.
+                // The request is rejected here, before it reaches the
+                // router, with the 400 that a malformed request gets.
+                try {
+                    req.json_body = json_parse(req.body);
+                } catch (const std::exception& e) {
+                    // The parser quotes the offending token in its
+                    // message, so the message can carry raw bytes the
+                    // client sent. The answer is JSON text and JSON text
+                    // is UTF-8, so the bytes are made valid before they
+                    // go into the response.
+                    fail(cfd, 400,
+                         utf8_sanitize(std::string("malformed JSON body: ") +
+                                       e.what()));
+                    return;
+                } catch (...) {
+                    fail(cfd, 400, "malformed JSON body");
+                    return;
+                }
             }
         }
 

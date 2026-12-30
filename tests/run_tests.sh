@@ -90,11 +90,21 @@ if [[ "$got" != *'"name":"alice"'* ]] || [[ "$got" != *'"age":30'* ]]; then
 fi
 
 # A malformed JSON number must not be accepted silently: "01" is not a valid
-# RFC 8259 number, so the body parser rejects it and there is nothing to echo.
-got="$(curl -s --max-time 2 -X POST -H 'Content-Type: application/json' \
+# RFC 8259 number, so the body parser rejects it.
+# A body that claims to be JSON but cannot be parsed is a malformed request,
+# so the server answers 400 and says what is wrong with the body. It used to
+# swallow the parse error and answer 200 with a null body, so the client
+# never learned that its body was broken.
+code="$(curl -s --max-time 2 -o /tmp/zynta_malformed_json.out -w '%{http_code}' \
+    -X POST -H 'Content-Type: application/json' \
     -d '{"name":"alice","age":01}' http://127.0.0.1:8765/echo)"
-if [[ "$got" != "null" ]]; then
-    echo "POST /echo with malformed number should not echo a body: $got" >&2
+got="$(cat /tmp/zynta_malformed_json.out)"
+if [[ "$code" != "400" ]]; then
+    echo "POST /echo with malformed number should be a 400, got $code: $got" >&2
+    exit 1
+fi
+if [[ "$got" != *'malformed JSON body'* ]]; then
+    echo "POST /echo with malformed number should say the body is malformed: $got" >&2
     exit 1
 fi
 
@@ -207,6 +217,12 @@ fi
 #      decodes to a control byte has to be refused.
 "$CXX_BIN" -std=c++17 -O2 -Iinclude tests/test_http_target.cpp src/zynta_json.o -o /tmp/zynta_test_http_target
 /tmp/zynta_test_http_target
+
+# 4d5. Malformed JSON body regression tests. A body that claims to be JSON
+#      but cannot be parsed is a malformed request: it has to be answered
+#      with 400 and it must never reach the handler.
+"$CXX_BIN" -std=c++17 -O2 -Iinclude tests/test_http_json_body.cpp src/zynta_json.o -o /tmp/zynta_test_http_json_body
+/tmp/zynta_test_http_json_body
 
 # 4e. Database binding tests. They cover the error contract of the DB
 # layer: a failing statement must leave a readable error message instead
