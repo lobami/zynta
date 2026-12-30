@@ -34,6 +34,28 @@ export CXX="$CXX_BIN"
 # 1. Build everything
 make build >/dev/null
 
+# 1b. The CLI in the tree has to be one this host can run.
+#
+# The repository used to carry a prebuilt CLI, so a fresh checkout on a
+# different machine got a binary that could not be executed there at all:
+# `zynta help` died with "Exec format error" and `zynta dev` never
+# started. The binary must not be tracked, and the build must always
+# produce one the host can run.
+if git -C "$ROOT" ls-files --error-unmatch bin/zynta >/dev/null 2>&1; then
+    echo "bin/zynta is tracked in the repository; a binary built elsewhere" >&2
+    echo "cannot be executed on every host" >&2
+    exit 1
+fi
+
+cli_help="$("$ROOT/bin/zynta" help 2>&1)" || {
+    echo "bin/zynta could not be executed on this host: $cli_help" >&2
+    exit 1
+}
+if [[ "$cli_help" != *"zynta new"* ]]; then
+    echo "bin/zynta help did not print the usage text: $cli_help" >&2
+    exit 1
+fi
+
 # 2. Smoke test the C++ server (hello_cpp) with curl
 ./hello_cpp 127.0.0.1 8765 &
 HTTP_PID=$!

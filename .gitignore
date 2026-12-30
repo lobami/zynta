@@ -4,6 +4,11 @@
 hello_cpp
 rest_api
 
+# The build directory holds the compiled CLI. It must never be tracked:
+# a binary in the tree is a binary for the machine that built it, and on
+# any other host it cannot be executed at all.
+/bin/
+
 # Editor / OS files
 .DS_Store
 .vscode/
