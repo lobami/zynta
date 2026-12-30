@@ -241,6 +241,60 @@ void test_a_body_that_is_not_claimed_to_be_json_is_left_alone() {
     assert(g_echo_calls.load() == before + 1);
 }
 
+
+// A body that carries bytes that are not valid UTF-8 must not make the
+// error answer invalid UTF-8. The parser quotes the offending token in
+// its message, and the answer is JSON text, which is UTF-8 (RFC 8259
+// section 8.1): a client that decodes the answer as UTF-8 has to be
+// able to read the error it was sent.
+void test_the_error_answer_is_valid_utf8() {
+    TestServer srv;
+    // A body whose broken number token holds a byte that is not part of
+    // any valid UTF-8 sequence. The parser quotes the token, so the
+    // quoted byte ends up in the error message.
+    const std::string body = std::string("{\"a\":") +
+                              "\xff\xfe" + std::string(",\"b\":01}");
+    RawClient c(srv.port());
+    const std::string res = c.request(post_request("application/json", body));
+    assert(status_of(res) == 400);
+    const std::string payload = body_of(res);
+    // The answer still says what is wrong with the body.
+    assert(payload.find("malformed JSON body") != std::string::npos);
+    // Every byte of the answer is part of a valid UTF-8 sequence.
+    std::size_t i = 0;
+    while (i < payload.size()) {
+        const unsigned char c = static_cast<unsigned char>(payload[i]);
+        std::size_t need = 0;
+        if (c < 0x80) {
+            need = 1;
+        } else if (c >= 0xC2 && c <= 0xDF) {
+            need = 2;
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            need = 3;
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            need = 4;
+        } else {
+            std::fprintf(stderr,
+                         "the error answer is not valid UTF-8 at byte %zu: %s\n",
+                         i, payload.c_str());
+            std::abort();
+        }
+        if (i + need > payload.size()) {
+            std::fprintf(stderr, "the error answer ends in the middle of a UTF-8 sequence\n");
+            std::abort();
+        }
+        for (std::size_t k = 1; k < need; ++k) {
+            const unsigned char cc = static_cast<unsigned char>(payload[i + k]);
+            if (cc < 0x80 || cc > 0xBF) {
+                std::fprintf(stderr,
+                             "the error answer is not valid UTF-8 at byte %zu\n", i);
+                std::abort();
+            }
+        }
+        i += need;
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -248,6 +302,7 @@ int main() {
     test_malformed_json_body_is_rejected_for_every_json_media_type();
     test_valid_json_body_still_reaches_the_handler();
     test_a_body_that_is_not_claimed_to_be_json_is_left_alone();
+    test_the_error_answer_is_valid_utf8();
     std::printf("test_http_json_body: OK\n");
     return 0;
 }
