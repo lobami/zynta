@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -1292,8 +1293,23 @@ private:
                                  (media.size() > 5 &&
                                   media.compare(media.size() - 5, 5, "+json") == 0);
             if (is_json) {
-                try { req.json_body = json_parse(req.body); }
-                catch (...) { req.json_body = Value::make_null(); }
+                // A body that claims to be JSON but cannot be parsed is a
+                // malformed request, not an empty one. Swallowing the
+                // parse error and handing the handler a null body made
+                // the server answer 200 to a request whose body was
+                // broken: the handler ran on data the client never sent
+                // and the client never learned that its body was wrong.
+                // The request is rejected here, before it reaches the
+                // router, with the 400 that a malformed request gets.
+                try {
+                    req.json_body = json_parse(req.body);
+                } catch (const std::exception& e) {
+                    fail(cfd, 400, std::string("malformed JSON body: ") + e.what());
+                    return;
+                } catch (...) {
+                    fail(cfd, 400, "malformed JSON body");
+                    return;
+                }
             }
         }
 
