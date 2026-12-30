@@ -72,6 +72,15 @@ rest_api: examples/rest_api.cpp include/zynta_http.h include/zynta_json.h includ
 # The user-facing `zynta` CLI. Built from src/zynta_cli.cpp; does not
 # link against libzynta because it's just a templating tool that
 # shells out to `novis zynta-serve` for dev mode.
+#
+# The target is phony on purpose: the CLI is a single small translation
+# unit, so relinking it costs a second, and it guarantees the binary in
+# the tree is one this host can actually run. A timestamp rule would
+# happily keep a binary that was built elsewhere (the repository used
+# to carry a macOS build of the CLI), and on a different host that
+# binary cannot be executed at all: `zynta help` would fail with
+# "Exec format error" and `zynta dev` would never start.
+.PHONY: bin/zynta
 bin/zynta: src/zynta_cli.cpp include/zynta_config.h
 	@mkdir -p bin
 	$(CXX) $(CXXFLAGS) -o $@ $<
