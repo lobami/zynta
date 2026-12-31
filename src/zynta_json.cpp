@@ -10,8 +10,10 @@
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <iomanip>
 #include <locale>
 #include <sstream>
 #include <stdexcept>
@@ -43,14 +45,27 @@ enum class NumConv {
 #define ZYNTA_JSON_HAS_FP_FROM_CHARS 1
 #endif
 
+// The floating point std::to_chars overloads are what the number writer
+// uses to produce the shortest spelling that reads back unchanged. libc++
+// only gained them in LLVM 20, so the feature test macro alone does not
+// decide: the probe below checks the overloads themselves.
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+#define ZYNTA_JSON_HAS_FP_TO_CHARS 1
+#endif
+
 // Escape hatch for the test suite: define ZYNTA_JSON_FORCE_FALLBACK to build
-// the parser without the floating point std::from_chars overloads, so the
-// classic-locale std::istringstream converter is the one that gets exercised.
-// The macro has to be undefined *before* the probe below is declared,
+// the number handling without the floating point std::from_chars and
+// std::to_chars overloads, so the classic-locale stream converter (parser)
+// and the classic-locale stream writer are the ones that get exercised.
+// The macro has to be undefined *before* the probes below are declared,
 // otherwise NumberConverter<true> would still be instantiated and the
 // fallback would never be selected.
 #if defined(ZYNTA_JSON_FORCE_FALLBACK) && defined(ZYNTA_JSON_HAS_FP_FROM_CHARS)
 #undef ZYNTA_JSON_HAS_FP_FROM_CHARS
+#endif
+
+#if defined(ZYNTA_JSON_FORCE_FALLBACK) && defined(ZYNTA_JSON_HAS_FP_TO_CHARS)
+#undef ZYNTA_JSON_HAS_FP_TO_CHARS
 #endif
 
 #if defined(ZYNTA_JSON_HAS_FP_FROM_CHARS)
@@ -66,6 +81,24 @@ struct HasFpFromChars {
                                     std::declval<const char*>(),
                                     std::declval<U&>(),
                                     std::chars_format::general),
+                    std::true_type{});
+    template <typename>
+    static std::false_type probe(...);
+    static constexpr bool value = decltype(probe<T>(0))::value;
+};
+#endif
+
+#if defined(ZYNTA_JSON_HAS_FP_TO_CHARS)
+// Detects whether std::to_chars really provides the floating point
+// overloads, for the same reason as the probe above.
+template <typename T>
+struct HasFpToChars {
+    template <typename U>
+    static auto probe(int)
+        -> decltype(std::to_chars(std::declval<char*>(),
+                                  std::declval<char*>(),
+                                  std::declval<U>(),
+                                  std::chars_format::scientific),
                     std::true_type{});
     template <typename>
     static std::false_type probe(...);
@@ -556,6 +589,172 @@ void write_indent(std::string& out, int depth) {
     for (int i = 0; i < depth; ++i) out += "  ";
 }
 
+// ----- Number writing ------------------------------------------------------
+
+// A double is written as the shortest JSON number that reads back as exactly
+// the same double.
+//
+// The writer used std::snprintf(buf, "%.17g", d), and that had two problems:
+//
+//   * std::snprintf honours the active LC_NUMERIC locale. Under es_ES.utf8
+//     the decimal separator is ',', so the writer produced "1,5", which is
+//     not JSON at all, and every client that parsed the answer rejected it.
+//   * "%.17g" always writes 17 significant digits, so 0.1 came out as
+//     "0.10000000000000001" even though "0.1" says exactly the same thing.
+//
+// The digits now come from std::to_chars, which is locale independent by
+// definition and writes the shortest spelling that round trips. On a
+// toolchain without the floating point overloads the classic-locale stream
+// below takes over: the stream is imbued with the classic locale, so the
+// decimal separator is always '.', and the precision is raised until the
+// value reads back unchanged.
+//
+// The notation follows the one JavaScript uses: a fixed spelling while the
+// decimal point stays where a human can read it (an exponent between -6 and
+// 20) and the scientific spelling outside of it. That keeps 100000 at
+// "100000" instead of turning it into "1e+05".
+
+// The significant digits of a value and the exponent of its scientific
+// spelling: the value is 1.23 * 10^exponent for the digits "123".
+struct Scientific {
+    std::string digits;
+    int exponent = 0;
+};
+
+// Splits a scientific spelling such as "-1.25e+03" into its digits and its
+// exponent. The exponent is the one of the printed form, so "1.25e+03" has
+// the digits "125" and the exponent 3.
+inline bool split_scientific(const std::string& text, Scientific& out) {
+    const std::size_t e = text.find('e');
+    if (e == std::string::npos) return false;
+    const std::string mantissa = text.substr(0, e);
+    const char* exponent_text = text.c_str() + e + 1;
+    char* end = nullptr;
+    const long exponent = std::strtol(exponent_text, &end, 10);
+    if (end == exponent_text || *end != '\0') return false;
+    if (exponent < -100000L || exponent > 100000L) return false;
+    std::string digits;
+    for (char c : mantissa) {
+        if (c == '.') continue;
+        if (c < '0' || c > '9') return false;
+        digits += c;
+    }
+    // Trailing zeros carry no information: "1.500e+03" and "1.5e+03" are
+    // the same value.
+    while (digits.size() > 1 && digits.back() == '0') digits.pop_back();
+    if (digits.empty()) return false;
+    out.digits = digits;
+    out.exponent = static_cast<int>(exponent);
+    return true;
+}
+
+// Reads a number back with the classic locale, so the check never depends
+// on the locale of the process.
+inline bool reads_back_as(const std::string& text, double expected) {
+    std::istringstream in(text);
+    in.imbue(std::locale::classic());
+    double got = 0.0;
+    in >> got;
+    if (in.fail()) return false;
+    return got == expected && std::signbit(got) == std::signbit(expected);
+}
+
+// Computes the shortest spelling of a value that reads back unchanged.
+// The template parameter selects the conversion, so the floating point
+// std::to_chars overloads are only mentioned in a branch that is never
+// instantiated on a toolchain without them.
+template <bool UseToChars>
+struct ShortestDigits;
+
+template <>
+struct ShortestDigits<true> {
+    template <typename T>
+    static bool compute(T value, Scientific& out) {
+        char buf[64];
+        std::to_chars_result r =
+            std::to_chars(buf, buf + sizeof(buf), value,
+                          std::chars_format::scientific);
+        if (r.ec != std::errc{}) return false;
+        return split_scientific(std::string(buf, r.ptr), out);
+    }
+};
+
+template <>
+struct ShortestDigits<false> {
+    template <typename T>
+    static bool compute(T value, Scientific& out) {
+        // The classic locale keeps the decimal separator a '.', whatever
+        // locale the process runs in. The precision is raised until the
+        // value reads back unchanged, which is the shortest spelling that
+        // round trips.
+        for (int precision = 1; precision <= 17; ++precision) {
+            std::ostringstream text;
+            text.imbue(std::locale::classic());
+            text << std::scientific << std::setprecision(precision - 1) << value;
+            const std::string spelling = text.str();
+            if (!reads_back_as(spelling, value)) continue;
+            return split_scientific(spelling, out);
+        }
+        return false;
+    }
+};
+
+inline bool shortest_digits(double value, Scientific& out) {
+#if defined(ZYNTA_JSON_HAS_FP_TO_CHARS)
+    return ShortestDigits<HasFpToChars<double>::value>::compute(value, out);
+#else
+    return ShortestDigits<false>::compute(value, out);
+#endif
+}
+
+// Formats a double as a JSON number.
+inline std::string format_double(double value) {
+    if (std::isnan(value) || std::isinf(value)) return "null";
+    const bool negative = std::signbit(value);
+    Scientific scientific;
+    if (!shortest_digits(std::fabs(value), scientific)) {
+        // The shortest spelling is always found, but a plain classic-locale
+        // spelling is a better answer than an empty string if it ever is not.
+        std::ostringstream text;
+        text.imbue(std::locale::classic());
+        text << std::setprecision(17) << value;
+        return text.str();
+    }
+    const std::string& digits = scientific.digits;
+    const int count = static_cast<int>(digits.size());
+    const int exponent = scientific.exponent;
+    std::string out;
+    if (negative) out += '-';
+    if (exponent >= -6 && exponent <= 20) {
+        if (exponent >= count - 1) {
+            // 100000 -> "100000"
+            out += digits;
+            out.append(static_cast<std::size_t>(exponent - (count - 1)), '0');
+        } else if (exponent >= 0) {
+            // 123456789.12345679 -> "123456789.12345679"
+            out += digits.substr(0, static_cast<std::size_t>(exponent + 1));
+            out += '.';
+            out += digits.substr(static_cast<std::size_t>(exponent + 1));
+        } else {
+            // 0.1 -> "0.1"
+            out += "0.";
+            out.append(static_cast<std::size_t>(-exponent - 1), '0');
+            out += digits;
+        }
+    } else {
+        // 1e+21 -> "1e+21", 1e-7 -> "1e-7"
+        out += digits.substr(0, 1);
+        if (count > 1) {
+            out += '.';
+            out += digits.substr(1);
+        }
+        out += 'e';
+        out += (exponent >= 0 ? '+' : '-');
+        out += std::to_string(exponent >= 0 ? exponent : -exponent);
+    }
+    return out;
+}
+
 void write_value(std::string& out, const ValuePtr& v, JsonStyle style, int depth) {
     if (!v) { out += "null"; return; }
     switch (v->kind) {
@@ -563,11 +762,7 @@ void write_value(std::string& out, const ValuePtr& v, JsonStyle style, int depth
         case Value::Kind::Bool:   out += std::get<bool>(v->data) ? "true" : "false"; break;
         case Value::Kind::Int:    out += std::to_string(std::get<int64_t>(v->data)); break;
         case Value::Kind::Double: {
-            double d = std::get<double>(v->data);
-            if (std::isnan(d) || std::isinf(d)) { out += "null"; break; }
-            char buf[32];
-            std::snprintf(buf, sizeof(buf), "%.17g", d);
-            out += buf;
+            out += format_double(std::get<double>(v->data));
             break;
         }
         case Value::Kind::String:
