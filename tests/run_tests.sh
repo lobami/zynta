@@ -183,6 +183,14 @@ fi
 "$CXX_BIN" -std=c++17 -O2 -Iinclude tests/test_json_unicode.cpp src/zynta_json.o -o /tmp/zynta_test_json_unicode
 /tmp/zynta_test_json_unicode
 
+# 4b3. JSON number-writer regression tests. A double has to be written as
+#      the shortest number that reads back unchanged, and the spelling must
+#      not depend on the locale of the process: a locale with a comma as the
+#      decimal separator used to turn 1.5 into "1,5", which is not JSON at
+#      all, and "%.17g" used to turn 0.1 into "0.10000000000000001".
+"$CXX_BIN" -std=c++17 -O2 -Iinclude tests/test_json_double_writer.cpp src/zynta_json.o -o /tmp/zynta_test_json_double_writer
+/tmp/zynta_test_json_double_writer
+
 # 4c. The same number tests against the classic-locale fallback converter.
 # On toolchains that provide the floating point std::from_chars overloads the
 # fallback is never selected, so it would otherwise go untested. The source
@@ -191,6 +199,13 @@ fi
 "$CXX_BIN" -std=c++17 -O2 -Iinclude -DZYNTA_JSON_FORCE_FALLBACK \
     tests/test_json_numbers.cpp src/zynta_json.cpp -o /tmp/zynta_test_json_numbers_fallback
 /tmp/zynta_test_json_numbers_fallback
+
+# 4c2. The number writer against the classic-locale fallback. On toolchains
+#       that provide the floating point std::to_chars overloads the fallback
+#       is never selected, so it would otherwise go untested.
+"$CXX_BIN" -std=c++17 -O2 -Iinclude -DZYNTA_JSON_FORCE_FALLBACK \
+    tests/test_json_double_writer.cpp src/zynta_json.cpp -o /tmp/zynta_test_json_double_writer_fallback
+/tmp/zynta_test_json_double_writer_fallback
 
 # 4d. HTTP request-framing regression tests. These talk raw TCP, so they
 # exercise the wire format the server parses (header name case,
