@@ -445,20 +445,48 @@ inline bool chunk_extensions_are_well_formed(const std::string& line,
     return true;
 }
 
-// Whether an Expect header holds a 100-continue expectation
-// (RFC 9110 §10.1.1). The header carries a list of expectations and the
-// expectation may sit at any place of it.
-inline bool expects_100_continue(const std::string& value) {
+// The expectations of an Expect header field (RFC 9110 §10.1.1).
+//
+// The header carries a list of expectations and every one of them may sit
+// at any place of it. The only expectation this server knows is the
+// 100-continue one, and only without a parameter: an expectation that
+// carries a parameter is one the server cannot fulfil, because the
+// 100-continue expectation defines none (RFC 9110 §10.1.1).
+//
+// An empty member of the list is not an expectation: a list may hold
+// empty members, and a client that asked for nothing is not asking for
+// something the server cannot fulfil.
+struct Expectations {
+    // Whether the list holds a 100-continue expectation.
+    bool can_continue = false;
+    // Whether the list holds an expectation the server cannot fulfil.
+    bool has_unknown = false;
+};
+
+inline Expectations parse_expectations(const std::string& value) {
+    Expectations result;
     std::size_t start = 0;
     for (;;) {
         const std::size_t comma = value.find(',', start);
         const std::string item = trim_ows(
             comma == std::string::npos ? value.substr(start)
                                        : value.substr(start, comma - start));
-        if (ascii_lower(item) == "100-continue") return true;
-        if (comma == std::string::npos) return false;
+        // An empty member is not an expectation.
+        if (!item.empty()) {
+            const std::string lowered = ascii_lower(item);
+            // A parameter turns the expectation into one the server
+            // cannot fulfil.
+            const std::size_t parameter = lowered.find_first_of(";=");
+            if (parameter == std::string::npos && lowered == "100-continue") {
+                result.can_continue = true;
+            } else {
+                result.has_unknown = true;
+            }
+        }
+        if (comma == std::string::npos) break;
         start = comma + 1;
     }
+    return result;
 }
 
 // The value of a hexadecimal digit, or -1 if the byte is not one.
@@ -1163,7 +1191,8 @@ private:
         ZYNTA_CLOSESOCK(cfd);
     }
 
-    // Read a chunked request body (RFC 9112 §7.1).
+public:
+    // Decode a chunked request body (RFC 9112 §7.1).
     //
     // The chunked framing is a sequence of chunks. A chunk starts with
     // its size in hexadecimal digits (optionally followed by chunk
@@ -1171,50 +1200,32 @@ private:
     // that many bytes, then a CRLF. The last chunk has the size zero;
     // it is followed by the trailer section and a final CRLF.
     //
-    // `pending` holds the bytes that arrived together with the request
-    // head and have not been consumed yet; more bytes are read from the
-    // socket as the framing needs them. The decoded body is written to
+    // `pending` holds the bytes that have arrived and have not been
+    // consumed yet. `read_more` fills it with the bytes that follow and
+    // returns 0 when it did, or the status to answer the client with
+    // when no more bytes are available. The decoded body is written to
     // `out`.
+    //
+    // The data of a chunk is copied into `out` as it arrives instead of
+    // being collected in `pending` first: the bytes are dropped from
+    // the buffer as soon as they are decoded, so a body near the limit
+    // is not resident twice - once as the raw bytes and once as the
+    // decoded body.
+    //
+    // The decoder is a static function so that it can be driven
+    // without a socket: the regression test feeds it the bytes of a
+    // body itself.
     //
     // Returns 0 when the whole body was read. On failure it returns the
     // status to answer the client with and puts the reason in `detail`.
-    int read_chunked_body(int cfd, std::string& pending, std::string& out,
-                          std::chrono::steady_clock::time_point started,
-                          std::string& detail) {
+    template <typename ReadMore>
+    static int read_chunked_body(std::string& pending, std::string& out,
+                                  ReadMore&& read_more, std::string& detail) {
         // How much of `pending` was already consumed.
         std::size_t pos = 0;
         // How many bytes the trailer section takes. The section is
         // bounded like the head of the request.
         std::size_t trailer_bytes = 0;
-        char chunk_buf[8192];
-
-        // Read more bytes into `pending`.
-        auto read_more = [&]() -> int {
-            for (;;) {
-                if (request_deadline_exceeded(started)) {
-                    detail = "request body timeout";
-                    return 408;
-                }
-                ssize_t n = ::recv(cfd, chunk_buf, sizeof(chunk_buf), 0);
-                if (n < 0) {
-                    if (ZYNTA_SOCK_ERR == ZYNTA_SOCK_EINTR) continue;
-                    if (sock_timed_out()) {
-                        detail = "request body timeout";
-                        return 408;
-                    }
-                    detail = "request body truncated";
-                    return 400;
-                }
-                if (n == 0) {
-                    // The peer went away in the middle of the body: the
-                    // message is incomplete and cannot be served.
-                    detail = "request body truncated";
-                    return 400;
-                }
-                pending.append(chunk_buf, static_cast<std::size_t>(n));
-                return 0;
-            }
-        };
 
         // Read one CRLF terminated line out of `pending`.
         auto read_line = [&](std::string& line) -> int {
@@ -1324,16 +1335,43 @@ private:
                 break;
             }
             // The chunk data, then the CRLF that ends the chunk.
-            while (pending.size() - pos < size + 2) {
+            //
+            // The data is copied into the decoded body as it arrives,
+            // and the bytes that were copied are dropped from the
+            // buffer: the raw bytes of a body near the limit are
+            // therefore not resident next to the decoded body.
+            std::size_t remaining = static_cast<std::size_t>(size);
+            while (remaining > 0) {
+                if (pending.size() == pos) {
+                    // The buffer holds nothing that is left to read:
+                    // the rest of the chunk has to be fetched.
+                    const int st = read_more();
+                    if (st != 0) return st;
+                    continue;
+                }
+                const std::size_t available = pending.size() - pos;
+                const std::size_t take =
+                    available < remaining ? available : remaining;
+                if (out.size() + take > kMaxBodyBytes) {
+                    detail = "request body too large";
+                    return 413;
+                }
+                out.append(pending, pos, take);
+                pos += take;
+                remaining -= take;
+                // The decoded bytes are dropped from the buffer, so
+                // that a body that is bigger than the buffer does not
+                // grow it without bound.
+                if (pos >= 64 * 1024) {
+                    pending.erase(0, pos);
+                    pos = 0;
+                }
+            }
+            // The CRLF that ends the chunk.
+            while (pending.size() - pos < 2) {
                 const int st = read_more();
                 if (st != 0) return st;
             }
-            if (out.size() + size > kMaxBodyBytes) {
-                detail = "request body too large";
-                return 413;
-            }
-            out.append(pending, pos, static_cast<std::size_t>(size));
-            pos += static_cast<std::size_t>(size);
             if (pending[pos] != '\r' || pending[pos + 1] != '\n') {
                 detail = "malformed chunked body";
                 return 400;
@@ -1347,6 +1385,46 @@ private:
             }
         }
         return 0;
+    }
+
+private:
+    // Read a chunked request body from the socket (RFC 9112 §7.1).
+    //
+    // The framing itself is decoded by read_chunked_body(); this method
+    // only supplies the bytes that are read from the socket.
+    int read_chunked_body_from_socket(int cfd, std::string& pending,
+                                      std::string& out,
+                                      std::chrono::steady_clock::time_point started,
+                                      std::string& detail) {
+        char chunk_buf[8192];
+        // Read more bytes into `pending`.
+        auto read_more = [&]() -> int {
+            for (;;) {
+                if (request_deadline_exceeded(started)) {
+                    detail = "request body timeout";
+                    return 408;
+                }
+                ssize_t n = ::recv(cfd, chunk_buf, sizeof(chunk_buf), 0);
+                if (n < 0) {
+                    if (ZYNTA_SOCK_ERR == ZYNTA_SOCK_EINTR) continue;
+                    if (sock_timed_out()) {
+                        detail = "request body timeout";
+                        return 408;
+                    }
+                    detail = "request body truncated";
+                    return 400;
+                }
+                if (n == 0) {
+                    // The peer went away in the middle of the body: the
+                    // message is incomplete and cannot be served.
+                    detail = "request body truncated";
+                    return 400;
+                }
+                pending.append(chunk_buf, static_cast<std::size_t>(n));
+                return 0;
+            }
+        };
+        return read_chunked_body(pending, out, read_more, detail);
     }
 
     void handle_client_request(int cfd) {
@@ -1589,6 +1667,25 @@ private:
             }
         }
 
+        // The expectations of the client (RFC 9110 §10.1.1). An
+        // expectation the server cannot fulfil is refused with 417
+        // (RFC 9110 §15.5.18), and it is refused before any body is
+        // read: the answer to such a request is never "wait and see".
+        //
+        // A list that holds a 100-continue expectation the server can
+        // fulfil is honoured: the interim response is owed for it
+        // (RFC 9110 §10.1.1), and the members the server does not know
+        // are ignored. A list that holds nothing the server can fulfil
+        // is refused.
+        auto expect = req.headers.find("Expect");
+        const Expectations expectations =
+            expect == req.headers.end() ? Expectations()
+                                         : parse_expectations(expect->second);
+        if (expectations.has_unknown && !expectations.can_continue) {
+            fail(cfd, 417, "expectation cannot be fulfilled");
+            return;
+        }
+
         // Body framing (RFC 9112 §6.1 / §6.3).
         bool chunked = false;
         if (has_transfer_encoding) {
@@ -1670,7 +1767,7 @@ private:
 
         // A client that announced a body and waits for permission to send
         // it needs an interim response (RFC 9110 §10.1.1).
-        auto expect = req.headers.find("Expect");
+        //
         // The header carries a list of expectations (RFC 9110 §10.1.1);
         // the interim response is owed when the list holds a
         // 100-continue expectation, wherever it sits in the list.
@@ -1679,8 +1776,7 @@ private:
         // is ignored there (RFC 9110 §10.1.1) and a 1xx response must
         // not be sent to such a client at all (RFC 9110 §15.2).
         const bool wants_continue =
-            version == "HTTP/1.1" && expect != req.headers.end() &&
-            expects_100_continue(expect->second);
+            version == "HTTP/1.1" && expectations.can_continue;
         auto send_continue = [&]() {
             if (!wants_continue) return;
             static const char kContinue[] = "HTTP/1.1 100 Continue\r\n\r\n";
@@ -1697,7 +1793,8 @@ private:
             send_continue();
             std::string decoded;
             std::string detail;
-            const int st = read_chunked_body(cfd, body, decoded, started, detail);
+            const int st = read_chunked_body_from_socket(cfd, body, decoded,
+                                                         started, detail);
             if (st != 0) {
                 fail(cfd, st, detail);
                 return;
