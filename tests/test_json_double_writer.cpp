@@ -16,6 +16,7 @@
 #include <clocale>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <limits>
@@ -185,6 +186,15 @@ int main() {
         }
         std::setlocale(LC_ALL, "C");
     } else {
+        // The check must not be skipped where it matters: on CI the locale
+        // is installed by the workflow, so a missing one is a broken job,
+        // not a reason to pass the test without checking anything.
+        if (std::getenv("CI")) {
+            fail("no locale with a comma decimal separator is installed, so "
+                 "the locale independence of the writer was not checked");
+            std::printf("FAIL: the locale check was skipped in CI\n");
+            return 1;
+        }
         std::printf("note: no locale with a comma decimal separator is "
                     "installed, the locale check was skipped\n");
     }

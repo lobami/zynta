@@ -20,12 +20,15 @@ jobs:
 
       # The JSON writer must not depend on the locale of the process, and
       # that can only be checked under a locale that uses a comma as the
-      # decimal separator. The writer regression test skips the check when
-      # no such locale is installed, so one is generated here.
+      # decimal separator. The writer regression test fails (instead of
+      # skipping the check) when CI is set and no such locale is installed,
+      # so the locale is generated here and the step fails if that does not
+      # work: a green job must never mean "the check was skipped".
       - name: Install a locale with a comma decimal separator
         run: |
-          sudo apt-get install -y locales || true
-          sudo locale-gen es_ES.UTF-8 || true
+          sudo apt-get install -y locales
+          sudo locale-gen es_ES.UTF-8
+          locale -a | grep -i es_ES
 
       # The database drivers are optional, but when the headers are on the
       # system the backends are compiled in - so CI also proves that the
@@ -68,8 +71,9 @@ jobs:
       # uses a comma as the decimal separator.
       - name: Install a locale with a comma decimal separator
         run: |
-          sudo apt-get install -y locales || true
-          sudo locale-gen es_ES.UTF-8 || true
+          sudo apt-get install -y locales
+          sudo locale-gen es_ES.UTF-8
+          locale -a | grep -i es_ES
 
       # The classic-locale fallback converter is only used on toolchains
       # without the floating point std::from_chars overloads, so it would

@@ -612,7 +612,9 @@ void write_indent(std::string& out, int depth) {
 // The notation follows the one JavaScript uses: a fixed spelling while the
 // decimal point stays where a human can read it (an exponent between -6 and
 // 20) and the scientific spelling outside of it. That keeps 100000 at
-// "100000" instead of turning it into "1e+05".
+// "100000" instead of turning it into "1e+05". A negative zero is the one
+// exception: it keeps its sign ("-0"), because that is the spelling that
+// reads back as the very same double.
 
 // The significant digits of a value and the exponent of its scientific
 // spelling: the value is 1.23 * 10^exponent for the digits "123".
@@ -693,9 +695,16 @@ struct ShortestDigits<false> {
             text << std::scientific << std::setprecision(precision - 1) << value;
             const std::string spelling = text.str();
             if (!reads_back_as(spelling, value)) continue;
-            return split_scientific(spelling, out);
+            if (split_scientific(spelling, out)) return true;
         }
-        return false;
+        // No precision read the value back. That happens for a subnormal on
+        // a platform whose stream refuses an underflowed result. The full
+        // precision of a double is used then: it is not the shortest
+        // spelling, but it is a spelling that reads back as the same value.
+        std::ostringstream text;
+        text.imbue(std::locale::classic());
+        text << std::scientific << std::setprecision(16) << value;
+        return split_scientific(text.str(), out);
     }
 };
 
@@ -714,11 +723,12 @@ inline std::string format_double(double value) {
     Scientific scientific;
     if (!shortest_digits(std::fabs(value), scientific)) {
         // The shortest spelling is always found, but a plain classic-locale
-        // spelling is a better answer than an empty string if it ever is not.
+        // spelling is a better answer than an empty string if it ever is
+        // not.
         std::ostringstream text;
         text.imbue(std::locale::classic());
-        text << std::setprecision(17) << value;
-        return text.str();
+        text << std::scientific << std::setprecision(16) << value;
+        return (negative ? "-" : "") + text.str();
     }
     const std::string& digits = scientific.digits;
     const int count = static_cast<int>(digits.size());
