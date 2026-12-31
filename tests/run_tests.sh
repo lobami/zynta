@@ -224,6 +224,13 @@ fi
 "$CXX_BIN" -std=c++17 -O2 -Iinclude tests/test_http_json_body.cpp src/zynta_json.o -o /tmp/zynta_test_http_json_body
 /tmp/zynta_test_http_json_body
 
+# 4d6. HTTP chunked transfer-coding regression tests. A body that is
+#      framed with the chunked coding (RFC 9112 §7.1) has to be decoded
+#      and delivered to the handler, and a malformed framing has to be
+#      refused.
+"$CXX_BIN" -std=c++17 -O2 -Iinclude tests/test_http_chunked.cpp src/zynta_json.o -o /tmp/zynta_test_http_chunked
+/tmp/zynta_test_http_chunked
+
 # 4e. Database binding tests. They cover the error contract of the DB
 # layer: a failing statement must leave a readable error message instead
 # of being reported as "no rows".

@@ -9,9 +9,9 @@
 //   * Same compiler, same warnings, same C++17 dialect as the rest of the
 //     Novis ecosystem.
 //   * The server is small (~300 LOC). It does HTTP/1.1, persistent
-//     connections, and a worker thread per request. It does NOT do TLS,
-//     chunked transfer, or HTTP/2 — those are out of scope for the Phase-1
-//     framework. Plug in a real server (cpp-httplib, Crow) for those later.
+//     connections, and a worker thread per request. It does NOT do TLS
+//     or HTTP/2 — those are out of scope for the Phase-1 framework. Plug
+//     in a real server (cpp-httplib, Crow) for those later.
 //
 // Threading model: one accept() thread + a fixed worker pool. Each request
 // runs on a worker; the handler returns a Response which we serialize and
@@ -338,6 +338,127 @@ inline bool is_token(const std::string& s) {
         if (!ok) return false;
     }
     return true;
+}
+
+// The name of a field that must not be sent in the trailer section
+// (RFC 9110 §6.5.1): a trailer field that is needed for the framing,
+// the routing, the request modifiers, the authentication or the
+// response control of the message is not allowed there.
+inline bool is_forbidden_trailer_field(const std::string& name) {
+    static const char* const kForbidden[] = {
+        // Message framing.
+        "content-length", "te", "trailer", "transfer-encoding",
+        // Routing.
+        "host",
+        // Request modifiers (controls and conditionals).
+        "cache-control", "expect", "max-forwards", "pragma", "range",
+        // Authentication.
+        "authorization", "cookie", "proxy-authenticate",
+        "proxy-authorization",
+        // Response control data.
+        "age", "expires", "retry-after", "set-cookie", "vary", "warning",
+        // Payload processing.
+        "content-encoding", "content-range", "content-type",
+        // Connection control.
+        "connection", "keep-alive", "proxy-connection", "upgrade", "via",
+    };
+    for (const char* const candidate : kForbidden) {
+        if (name == candidate) return true;
+    }
+    return false;
+}
+
+// The chunk extensions of a chunk size line have to be well formed
+// (RFC 9112 §7.1.1): the line is a list of ";" separated extensions,
+// each with a token name and an optional "=" and a token or quoted
+// string value. The extensions are ignored by the server, but a
+// malformed one is a malformed framing and is refused.
+inline bool chunk_extensions_are_well_formed(const std::string& line,
+                                             std::size_t pos) {
+    while (pos < line.size()) {
+        // The ";" that opens the extension.
+        if (line[pos] != ';') return false;
+        ++pos;
+        // Optional whitespace after the ";" (RFC 9112 §7.1.1).
+        while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) {
+            ++pos;
+        }
+        // The name of the extension: a token.
+        const std::size_t name_start = pos;
+        while (pos < line.size() && line[pos] != '=' && line[pos] != ';' &&
+               line[pos] != ' ' && line[pos] != '\t') {
+            ++pos;
+        }
+        if (!is_token(line.substr(name_start, pos - name_start))) return false;
+        // Optional whitespace before the "=" of the value.
+        while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) {
+            ++pos;
+        }
+        if (pos < line.size() && line[pos] == '=') {
+            ++pos;
+            while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) {
+                ++pos;
+            }
+            if (pos < line.size() && line[pos] == '"') {
+                // A quoted string (RFC 9110 §5.6.4): the bytes up to the
+                // closing quote are qdtext, and a quoted pair is a
+                // backslash with a horizontal tab, a space, a visible
+                // character or an obs-text behind it.
+                ++pos;
+                while (pos < line.size() && line[pos] != '"') {
+                    const unsigned char u = static_cast<unsigned char>(line[pos]);
+                    if (line[pos] == '\\') {
+                        // A quoted pair: the byte behind the backslash.
+                        ++pos;
+                        if (pos >= line.size()) return false;
+                        const unsigned char e =
+                            static_cast<unsigned char>(line[pos]);
+                        if (e != '\t' && e != ' ' &&
+                            !(e >= 0x21 && e <= 0x7e) && !(e >= 0x80)) {
+                            return false;
+                        }
+                    } else if (u != '\t' && u != ' ' &&
+                               !(u >= 0x21 && u <= 0x5b) &&
+                               !(u >= 0x5d && u <= 0x7e) && !(u >= 0x80)) {
+                        return false;
+                    }
+                    ++pos;
+                }
+                if (pos >= line.size()) return false;
+                ++pos;
+            } else {
+                const std::size_t value_start = pos;
+                while (pos < line.size() && line[pos] != ';' &&
+                       line[pos] != ' ' && line[pos] != '\t') {
+                    ++pos;
+                }
+                if (!is_token(line.substr(value_start, pos - value_start))) {
+                    return false;
+                }
+            }
+        }
+        // Optional whitespace before the next extension.
+        while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) {
+            ++pos;
+        }
+    }
+    return true;
+}
+
+// Whether an Expect header holds a 100-continue expectation
+// (RFC 9110 §10.1.1). The header carries a list of expectations and the
+// expectation may sit at any place of it.
+inline bool expects_100_continue(const std::string& value) {
+    std::size_t start = 0;
+    for (;;) {
+        const std::size_t comma = value.find(',', start);
+        const std::string item = trim_ows(
+            comma == std::string::npos ? value.substr(start)
+                                       : value.substr(start, comma - start));
+        if (ascii_lower(item) == "100-continue") return true;
+        if (comma == std::string::npos) return false;
+        start = comma + 1;
+    }
 }
 
 // The value of a hexadecimal digit, or -1 if the byte is not one.
@@ -1007,14 +1128,14 @@ private:
     // error path (fail()) that the client asked for the headers only.
     static inline thread_local bool head_request_ = false;
 
-    // Read until "\r\n\r\n" then the Content-Length body. Single-shot
-    // requests; we don't do chunked or HTTP keep-alive pipelining.
+    // Read until "\r\n\r\n" then the body. Single-shot requests; we
+    // don't do HTTP keep-alive pipelining.
     //
     // The framing follows RFC 9112 §6: the request head is delimited by
-    // CRLFCRLF and the body is delimited by Content-Length (or chunked
-    // transfer coding, which this server does not implement). Anything
-    // that does not fit that grammar is answered with an error status
-    // instead of being silently reinterpreted.
+    // CRLFCRLF and the body is delimited by Content-Length or by the
+    // chunked transfer coding. Anything that does not fit that grammar is
+    // answered with an error status instead of being silently
+    // reinterpreted.
     // Entry point for one connection. It owns the socket: whatever
     // happens inside handle_client_request -- including an exception
     // thrown by a user handler -- the client gets an answer and the file
@@ -1040,6 +1161,192 @@ private:
         // the response we just wrote, so drain first.
         drain_socket(cfd, kDrainTimeoutMs);
         ZYNTA_CLOSESOCK(cfd);
+    }
+
+    // Read a chunked request body (RFC 9112 §7.1).
+    //
+    // The chunked framing is a sequence of chunks. A chunk starts with
+    // its size in hexadecimal digits (optionally followed by chunk
+    // extensions, which are ignored), then the chunk data of exactly
+    // that many bytes, then a CRLF. The last chunk has the size zero;
+    // it is followed by the trailer section and a final CRLF.
+    //
+    // `pending` holds the bytes that arrived together with the request
+    // head and have not been consumed yet; more bytes are read from the
+    // socket as the framing needs them. The decoded body is written to
+    // `out`.
+    //
+    // Returns 0 when the whole body was read. On failure it returns the
+    // status to answer the client with and puts the reason in `detail`.
+    int read_chunked_body(int cfd, std::string& pending, std::string& out,
+                          std::chrono::steady_clock::time_point started,
+                          std::string& detail) {
+        // How much of `pending` was already consumed.
+        std::size_t pos = 0;
+        // How many bytes the trailer section takes. The section is
+        // bounded like the head of the request.
+        std::size_t trailer_bytes = 0;
+        char chunk_buf[8192];
+
+        // Read more bytes into `pending`.
+        auto read_more = [&]() -> int {
+            for (;;) {
+                if (request_deadline_exceeded(started)) {
+                    detail = "request body timeout";
+                    return 408;
+                }
+                ssize_t n = ::recv(cfd, chunk_buf, sizeof(chunk_buf), 0);
+                if (n < 0) {
+                    if (ZYNTA_SOCK_ERR == ZYNTA_SOCK_EINTR) continue;
+                    if (sock_timed_out()) {
+                        detail = "request body timeout";
+                        return 408;
+                    }
+                    detail = "request body truncated";
+                    return 400;
+                }
+                if (n == 0) {
+                    // The peer went away in the middle of the body: the
+                    // message is incomplete and cannot be served.
+                    detail = "request body truncated";
+                    return 400;
+                }
+                pending.append(chunk_buf, static_cast<std::size_t>(n));
+                return 0;
+            }
+        };
+
+        // Read one CRLF terminated line out of `pending`.
+        auto read_line = [&](std::string& line) -> int {
+            for (;;) {
+                const std::size_t eol = pending.find("\r\n", pos);
+                if (eol != std::string::npos) {
+                    line.assign(pending, pos, eol - pos);
+                    pos = eol + 2;
+                    return 0;
+                }
+                if (pending.size() - pos > kMaxHeadBytes) {
+                    detail = "malformed chunked body";
+                    return 400;
+                }
+                const int st = read_more();
+                if (st != 0) return st;
+            }
+        };
+
+        for (;;) {
+            std::string line;
+            const int line_status = read_line(line);
+            if (line_status != 0) return line_status;
+
+            // The size of the chunk: 1*HEXDIG, then the chunk
+            // extensions, which this server ignores (RFC 9112 §7.1.1).
+            std::size_t hex_len = 0;
+            while (hex_len < line.size() && hex_digit_value(line[hex_len]) >= 0) {
+                ++hex_len;
+            }
+            if (hex_len == 0) {
+                detail = "malformed chunk size";
+                return 400;
+            }
+            // Whatever follows the size has to be a chunk extension
+            // (RFC 9112 §7.1.1): the extension name is a token and
+            // its value is a token or a quoted string. The extensions are
+            // ignored, but a malformed one is refused: it is a framing
+            // field and it has to be well formed.
+            std::size_t rest_pos = hex_len;
+            while (rest_pos < line.size() &&
+                   (line[rest_pos] == ' ' || line[rest_pos] == '\t')) {
+                ++rest_pos;
+            }
+            if (rest_pos < line.size() && line[rest_pos] != ';') {
+                detail = "malformed chunk size";
+                return 400;
+            }
+            if (!chunk_extensions_are_well_formed(line, rest_pos)) {
+                detail = "malformed chunk extension";
+                return 400;
+            }
+            std::uint64_t size = 0;
+            for (std::size_t i = 0; i < hex_len; ++i) {
+                const int digit = hex_digit_value(line[i]);
+                if (size > (UINT64_MAX - static_cast<std::uint64_t>(digit)) / 16) {
+                    detail = "malformed chunk size";
+                    return 400;
+                }
+                size = size * 16 + static_cast<std::uint64_t>(digit);
+            }
+            if (size > kMaxBodyBytes) {
+                detail = "request body too large";
+                return 413;
+            }
+            if (size == 0) {
+                // The last chunk: the trailer section follows, and it
+                // ends with an empty line (RFC 9112 §7.1.2).
+                for (;;) {
+                    std::string field;
+                    const int field_status = read_line(field);
+                    if (field_status != 0) return field_status;
+                    if (field.empty()) break;
+                    const std::size_t colon = field.find(':');
+                    if (colon == std::string::npos) {
+                        detail = "malformed trailer field";
+                        return 400;
+                    }
+                    const std::string name = ascii_lower(field.substr(0, colon));
+                    if (!is_token(name)) {
+                        detail = "malformed trailer field";
+                        return 400;
+                    }
+                    // A field that is essential to the framing of the
+                    // message must not be sent in the trailer section
+                    // (RFC 9110 §6.5.1).
+                    if (is_forbidden_trailer_field(name)) {
+                        detail = "forbidden trailer field";
+                        return 400;
+                    }
+                    // The value has to be a field value: no control
+                    // character but a horizontal tab (RFC 9110 §5.5).
+                    const std::string value = field.substr(colon + 1);
+                    for (const char c : value) {
+                        const unsigned char u = static_cast<unsigned char>(c);
+                        if ((u < 0x20 && u != '\t') || u == 0x7f) {
+                            detail = "malformed trailer field";
+                            return 400;
+                        }
+                    }
+                    trailer_bytes += field.size() + 2;
+                    if (trailer_bytes > kMaxHeadBytes) {
+                        detail = "trailer section too large";
+                        return 400;
+                    }
+                }
+                break;
+            }
+            // The chunk data, then the CRLF that ends the chunk.
+            while (pending.size() - pos < size + 2) {
+                const int st = read_more();
+                if (st != 0) return st;
+            }
+            if (out.size() + size > kMaxBodyBytes) {
+                detail = "request body too large";
+                return 413;
+            }
+            out.append(pending, pos, static_cast<std::size_t>(size));
+            pos += static_cast<std::size_t>(size);
+            if (pending[pos] != '\r' || pending[pos + 1] != '\n') {
+                detail = "malformed chunked body";
+                return 400;
+            }
+            pos += 2;
+            // The consumed bytes are dropped, so that a body that is
+            // bigger than the buffer does not grow it without bound.
+            if (pos > 0) {
+                pending.erase(0, pos);
+                pos = 0;
+            }
+        }
+        return 0;
     }
 
     void handle_client_request(int cfd) {
@@ -1283,6 +1590,7 @@ private:
         }
 
         // Body framing (RFC 9112 §6.1 / §6.3).
+        bool chunked = false;
         if (has_transfer_encoding) {
             // A request with both Transfer-Encoding and Content-Length is
             // a smuggling attempt and must be rejected (RFC 9112 §6.1).
@@ -1290,13 +1598,115 @@ private:
                 fail(cfd, 400, "Transfer-Encoding with Content-Length");
                 return;
             }
-            // Chunked transfer coding is not implemented yet.
-            fail(cfd, 501, "Transfer-Encoding is not supported");
-            return;
+            // The transfer codings the client announced, in order
+            // (RFC 9112 §6.1). The chunked coding has to be the last one
+            // and it may not be applied twice (RFC 9112 §7.1).
+            const std::string te_value = req.headers.find("Transfer-Encoding")->second;
+            std::vector<std::string> codings;
+            std::size_t te_pos = 0;
+            while (te_pos <= te_value.size()) {
+                const std::size_t comma = te_value.find(',', te_pos);
+                codings.push_back(ascii_lower(trim_ows(te_value.substr(
+                    te_pos, comma == std::string::npos ? std::string::npos
+                                                       : comma - te_pos))));
+                if (codings.back().empty()) {
+                    fail(cfd, 400, "malformed Transfer-Encoding");
+                    return;
+                }
+                if (comma == std::string::npos) break;
+                te_pos = comma + 1;
+            }
+            std::size_t chunked_count = 0;
+            for (const std::string& coding : codings) {
+                // A coding may carry parameters ("coding" OWS ";" OWS
+                // "parameter", RFC 9110 §10.1.1). The chunked coding
+                // does not define any (RFC 9112 §7.1), so a parameterised
+                // chunked is a malformed transfer coding and not an
+                // unknown one.
+                const std::size_t semi = coding.find(';');
+                const std::string name = trim_ows(
+                    semi == std::string::npos ? coding : coding.substr(0, semi));
+                if (name == "chunked") {
+                    if (semi != std::string::npos) {
+                        fail(cfd, 400, "malformed Transfer-Encoding");
+                        return;
+                    }
+                    ++chunked_count;
+                }
+            }
+            if (chunked_count == 0) {
+                // A transfer coding this server does not understand
+                // (RFC 9112 §6.1).
+                fail(cfd, 501, "Transfer-Encoding is not supported");
+                return;
+            }
+            if (chunked_count > 1) {
+                fail(cfd, 400, "chunked transfer coding applied more than once");
+                return;
+            }
+            if (codings.back() != "chunked") {
+                // The chunked coding has to be the last one: otherwise the
+                // length of the body cannot be determined reliably
+                // (RFC 9112 §6.3).
+                fail(cfd, 400, "Transfer-Encoding does not end with chunked");
+                return;
+            }
+            // A coding this server cannot decode sits in front of the
+            // chunked one (RFC 9112 §6.1).
+            for (const std::string& coding : codings) {
+                if (coding != "chunked") {
+                    fail(cfd, 501, "Transfer-Encoding is not supported");
+                    return;
+                }
+            }
+            if (version != "HTTP/1.1") {
+                // The chunked coding is an HTTP/1.1 feature
+                // (RFC 9112 §7.1).
+                fail(cfd, 400, "chunked transfer coding requires HTTP/1.1");
+                return;
+            }
+            chunked = true;
+        }
+
+        // A client that announced a body and waits for permission to send
+        // it needs an interim response (RFC 9110 §10.1.1).
+        auto expect = req.headers.find("Expect");
+        // The header carries a list of expectations (RFC 9110 §10.1.1);
+        // the interim response is owed when the list holds a
+        // 100-continue expectation, wherever it sits in the list.
+        //
+        // An HTTP/1.0 client gets no interim response: the expectation
+        // is ignored there (RFC 9110 §10.1.1) and a 1xx response must
+        // not be sent to such a client at all (RFC 9110 §15.2).
+        const bool wants_continue =
+            version == "HTTP/1.1" && expect != req.headers.end() &&
+            expects_100_continue(expect->second);
+        auto send_continue = [&]() {
+            if (!wants_continue) return;
+            static const char kContinue[] = "HTTP/1.1 100 Continue\r\n\r\n";
+            // The interim response has its own small budget: it must go
+            // out even when the request budget is nearly spent.
+            send_all(cfd, kContinue, sizeof(kContinue) - 1,
+                     std::chrono::steady_clock::now(),
+                     send_timeout_ms_.load());
+        };
+
+        if (chunked) {
+            // The body is framed with the chunked transfer coding
+            // (RFC 9112 §7.1).
+            send_continue();
+            std::string decoded;
+            std::string detail;
+            const int st = read_chunked_body(cfd, body, decoded, started, detail);
+            if (st != 0) {
+                fail(cfd, st, detail);
+                return;
+            }
+            body = std::move(decoded);
         }
 
         std::uint64_t want = 0;
-        if (content_length_fields > 0) {
+        if (!chunked && content_length_fields > 0) {
             if (!parse_content_length(content_length_value, want)) {
                 fail(cfd, 400, "invalid Content-Length");
                 return;
@@ -1305,18 +1715,7 @@ private:
                 fail(cfd, 413, "request body too large");
                 return;
             }
-            // A client that announced a body and waits for permission to
-            // send it needs an interim response (RFC 9110 §10.1.1).
-            auto expect = req.headers.find("Expect");
-            if (expect != req.headers.end() &&
-                ascii_lower(trim_ows(expect->second)) == "100-continue") {
-                static const char kContinue[] = "HTTP/1.1 100 Continue\r\n\r\n";
-                // The interim response has its own small budget: it must
-                // go out even when the request budget is nearly spent.
-                send_all(cfd, kContinue, sizeof(kContinue) - 1,
-                         std::chrono::steady_clock::now(),
-                         send_timeout_ms_.load());
-            }
+            send_continue();
             while (body.size() < want) {
                 if (request_deadline_exceeded(started)) {
                     fail(cfd, 408, "request body timeout");
@@ -1342,7 +1741,7 @@ private:
             // Bytes past the declared body belong to no message; this
             // server does not pipeline, so they are dropped.
             body.resize(static_cast<std::size_t>(want));
-        } else if (!body.empty()) {
+        } else if (!chunked && !body.empty()) {
             // Without Content-Length or Transfer-Encoding the request has
             // no body (RFC 9112 §6.3), so trailing bytes are a framing
             // error rather than an (unbounded) body.
