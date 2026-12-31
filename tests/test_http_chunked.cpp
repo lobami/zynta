@@ -336,7 +336,7 @@ void test_an_http_1_0_client_gets_no_interim_response() {
 }
 
 void test_an_unknown_expectation_is_refused() {
-    // RFC 9110 §15.5.17: the answer to an expectation the server
+    // RFC 9110 §15.5.18: the answer to an expectation the server
     // cannot fulfil is 417. The server ignored such an expectation
     // before, so the client never learned that its request was not
     // going to be served the way it asked for.

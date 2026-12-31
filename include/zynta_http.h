@@ -1669,7 +1669,7 @@ private:
 
         // The expectations of the client (RFC 9110 §10.1.1). An
         // expectation the server cannot fulfil is refused with 417
-        // (RFC 9110 §15.5.17), and it is refused before any body is
+        // (RFC 9110 §15.5.18), and it is refused before any body is
         // read: the answer to such a request is never "wait and see".
         //
         // A list that holds a 100-continue expectation the server can
