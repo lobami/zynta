@@ -13,7 +13,8 @@
 //     connection (RFC 9112 §6.3)
 //   * a Content-Length larger than the body actually sent is answered with
 //     400 instead of being silently padded (RFC 9112 §6.3)
-//   * a Transfer-Encoding request is answered with 501 (RFC 9112 §6.1)
+//   * a Transfer-Encoding request with a coding the server does not
+//     understand is answered with 501 (RFC 9112 §6.1)
 //   * conflicting duplicate Content-Length headers are answered with 400
 //   * an HTTP/1.1 request without a Host header is answered with 400
 //   * a request head larger than the limit is answered with 431
@@ -339,12 +340,14 @@ void test_conflicting_content_length_is_rejected() {
     assert(status_of(res) == 400);
 }
 
-void test_transfer_encoding_is_not_implemented() {
+void test_an_unknown_transfer_encoding_is_not_implemented() {
+    // The chunked coding is understood (RFC 9112 §7.1), a coding the
+    // server cannot decode is not (RFC 9112 §6.1).
     TestServer srv;
     RawClient c(srv.port());
     std::string req = "POST /echo HTTP/1.1\r\n";
     req += "Host: 127.0.0.1\r\n";
-    req += "Transfer-Encoding: chunked\r\n";
+    req += "Transfer-Encoding: gzip\r\n";
     req += "\r\n";
     req += "5\r\nhello\r\n0\r\n\r\n";
 
@@ -692,7 +695,7 @@ int main() {
     test_negative_content_length_is_rejected();
     test_truncated_body_is_rejected();
     test_conflicting_content_length_is_rejected();
-    test_transfer_encoding_is_not_implemented();
+    test_an_unknown_transfer_encoding_is_not_implemented();
     test_missing_host_is_rejected();
     test_oversized_head_is_rejected();
     test_oversized_body_is_rejected();
