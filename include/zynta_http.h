@@ -1618,14 +1618,20 @@ private:
             }
             std::size_t chunked_count = 0;
             for (const std::string& coding : codings) {
-                if (coding == "chunked") {
+                // A coding may carry parameters ("coding" OWS ";" OWS
+                // "parameter", RFC 9110 §10.1.1). The chunked coding
+                // does not define any (RFC 9112 §7.1), so a parameterised
+                // chunked is a malformed transfer coding and not an
+                // unknown one.
+                const std::size_t semi = coding.find(';');
+                const std::string name = trim_ows(
+                    semi == std::string::npos ? coding : coding.substr(0, semi));
+                if (name == "chunked") {
+                    if (semi != std::string::npos) {
+                        fail(cfd, 400, "malformed Transfer-Encoding");
+                        return;
+                    }
                     ++chunked_count;
-                } else if (coding.compare(0, 8, "chunked;") == 0) {
-                    // The chunked coding does not define any parameter
-                    // (RFC 9112 §7.1), so a parameterised chunked is a
-                    // malformed transfer coding and not an unknown one.
-                    fail(cfd, 400, "malformed Transfer-Encoding");
-                    return;
                 }
             }
             if (chunked_count == 0) {

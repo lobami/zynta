@@ -406,20 +406,20 @@ void test_every_forbidden_trailer_field_is_refused() {
     // allowable in a trailer by default).
     const char* const forbidden[] = {
         // Message framing.
-        "Content-Length", "Transfer-Encoding", "Host", "Trailer", "TE",
+        "Content-Length", "Transfer-Encoding", "Trailer", "TE",
         // Routing.
-        // (Host is above.)
+        "Host",
         // Request modifiers (controls and conditionals).
-        "Authorization", "Proxy-Authorization", "Proxy-Authenticate",
         "Cache-Control", "Expect", "Max-Forwards", "Pragma", "Range",
         // Authentication.
-        "Set-Cookie", "Cookie", "Upgrade", "Via",
+        "Authorization", "Cookie", "Proxy-Authenticate",
+        "Proxy-Authorization",
         // Response control data.
-        "Age", "Expires", "Retry-After", "Vary", "Warning",
+        "Age", "Expires", "Retry-After", "Set-Cookie", "Vary", "Warning",
         // Payload processing.
         "Content-Encoding", "Content-Range", "Content-Type",
         // Connection control.
-        "Connection", "Keep-Alive", "Proxy-Connection",
+        "Connection", "Keep-Alive", "Proxy-Connection", "Upgrade", "Via",
     };
     for (const char* const field : forbidden) {
         TestServer srv;
@@ -571,15 +571,20 @@ void test_a_parameterised_chunked_coding_is_refused() {
     // RFC 9112 §7.1: the chunked coding does not define any parameter,
     // so a parameterised chunked is a malformed transfer coding and not
     // an unknown one.
-    TestServer srv;
-    std::string req = "POST /echo HTTP/1.1\r\n";
-    req += "Host: 127.0.0.1\r\n";
-    req += "Transfer-Encoding: chunked;q=1\r\n";
-    req += "\r\n";
-    req += "5\r\nhello\r\n0\r\n\r\n";
-    const std::string res = RawClient(srv.port()).request(req);
-    assert(status_of(res) == 400);
-    assert(body_of(res).find("malformed Transfer-Encoding") != std::string::npos);
+    // The whitespace before the ";" is optional (RFC 9110 §10.1.1), so
+    // both spellings have to be refused the same way.
+    const char* const spellings[] = {"chunked;q=1", "chunked ;q=1"};
+    for (const char* const spelling : spellings) {
+        TestServer srv;
+        std::string req = "POST /echo HTTP/1.1\r\n";
+        req += "Host: 127.0.0.1\r\n";
+        req += std::string("Transfer-Encoding: ") + spelling + "\r\n";
+        req += "\r\n";
+        req += "5\r\nhello\r\n0\r\n\r\n";
+        const std::string res = RawClient(srv.port()).request(req);
+        assert(status_of(res) == 400);
+        assert(body_of(res).find("malformed Transfer-Encoding") != std::string::npos);
+    }
 }
 
 void test_a_chunked_request_on_http_1_0_is_refused() {
