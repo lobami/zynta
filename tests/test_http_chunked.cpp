@@ -138,6 +138,15 @@ std::string final_body_of(const std::string& response) {
     return response.substr(sep + 4);
 }
 
+// The status of the final response of an exchange that carried an
+// interim response: the interim response is a response of its own, so
+// the status of the final one follows its last status line.
+int final_status_of(const std::string& response) {
+    const std::size_t last = response.rfind("HTTP/1.1 ");
+    if (last == std::string::npos) return status_of(response);
+    return std::atoi(response.c_str() + last + 9);
+}
+
 // The handler echoes the body it received, so the test can tell whether
 // the chunked body was decoded and delivered.
 class TestServer {
@@ -362,6 +371,41 @@ void test_a_parameterised_100_continue_expectation_is_refused() {
     assert(status_of(res) == 417);
     assert(body_of(res).find("expectation cannot be fulfilled") !=
            std::string::npos);
+}
+
+void test_an_empty_expectation_is_not_refused() {
+    // A list may hold empty members (RFC 9110 §5.6.1), and a client
+    // that asked for nothing is not asking for something the server
+    // cannot fulfil. The request is served, and no interim response is
+    // owed either.
+    TestServer srv;
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Content-Length: 5\r\n";
+    req += "Expect: \r\n";
+    req += "\r\n";
+    req += "hello";
+    const std::string res = RawClient(srv.port()).request(req);
+    assert(status_of(res) == 200);
+    assert(res.find("100 Continue") == std::string::npos);
+    assert(body_of(res) == "hello");
+}
+
+void test_an_empty_member_in_an_expectation_list_is_not_refused() {
+    // The list "100-continue, ," holds a 100-continue expectation and
+    // two empty members. The empty members are not expectations, so the
+    // request is served with the interim response.
+    TestServer srv;
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Content-Length: 5\r\n";
+    req += "Expect: 100-continue, ,\r\n";
+    req += "\r\n";
+    req += "hello";
+    const std::string res = RawClient(srv.port()).request(req);
+    assert(res.find("100 Continue") != std::string::npos);
+    assert(final_status_of(res) == 200);
+    assert(final_body_of(res) == "hello");
 }
 
 void test_an_unknown_expectation_is_refused_before_the_body_is_read() {
@@ -829,6 +873,8 @@ int main() {
     test_an_http_1_0_client_gets_no_interim_response();
     test_an_unknown_expectation_is_refused();
     test_a_parameterised_100_continue_expectation_is_refused();
+    test_an_empty_expectation_is_not_refused();
+    test_an_empty_member_in_an_expectation_list_is_not_refused();
     test_an_unknown_expectation_is_refused_before_the_body_is_read();
     test_an_unknown_transfer_coding_is_refused();
     test_an_unknown_coding_in_front_of_the_chunked_one_is_refused();

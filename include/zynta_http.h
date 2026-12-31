@@ -452,6 +452,10 @@ inline bool chunk_extensions_are_well_formed(const std::string& line,
 // 100-continue one, and only without a parameter: an expectation that
 // carries a parameter is one the server cannot fulfil, because the
 // 100-continue expectation defines none (RFC 9110 §10.1.1).
+//
+// An empty member of the list is not an expectation: a list may hold
+// empty members, and a client that asked for nothing is not asking for
+// something the server cannot fulfil.
 struct Expectations {
     // Whether the list holds a 100-continue expectation.
     bool can_continue = false;
@@ -467,14 +471,17 @@ inline Expectations parse_expectations(const std::string& value) {
         const std::string item = trim_ows(
             comma == std::string::npos ? value.substr(start)
                                        : value.substr(start, comma - start));
-        const std::string lowered = ascii_lower(item);
-        // A parameter turns the expectation into one the server cannot
-        // fulfil.
-        const std::size_t parameter = lowered.find_first_of(";=");
-        if (parameter == std::string::npos && lowered == "100-continue") {
-            result.can_continue = true;
-        } else {
-            result.has_unknown = true;
+        // An empty member is not an expectation.
+        if (!item.empty()) {
+            const std::string lowered = ascii_lower(item);
+            // A parameter turns the expectation into one the server
+            // cannot fulfil.
+            const std::size_t parameter = lowered.find_first_of(";=");
+            if (parameter == std::string::npos && lowered == "100-continue") {
+                result.can_continue = true;
+            } else {
+                result.has_unknown = true;
+            }
         }
         if (comma == std::string::npos) break;
         start = comma + 1;
@@ -1664,6 +1671,12 @@ private:
         // expectation the server cannot fulfil is refused with 417
         // (RFC 9110 §15.5.17), and it is refused before any body is
         // read: the answer to such a request is never "wait and see".
+        //
+        // A list that holds a 100-continue expectation the server can
+        // fulfil is honoured: the interim response is owed for it
+        // (RFC 9110 §10.1.1), and the members the server does not know
+        // are ignored. A list that holds nothing the server can fulfil
+        // is refused.
         auto expect = req.headers.find("Expect");
         const Expectations expectations =
             expect == req.headers.end() ? Expectations()
