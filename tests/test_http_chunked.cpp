@@ -308,16 +308,208 @@ void test_a_100_continue_expectation_is_honoured_in_any_position() {
 void test_an_http_1_0_client_gets_no_interim_response() {
     // RFC 9110 §15.2: a 1xx response must not be sent to an HTTP/1.0
     // client, and the expectation is ignored there (RFC 9110 §10.1.1).
+    //
+    // The body is framed with a length, so the server really is asked
+    // for the interim response: a chunked body would be refused for
+    // another reason (the chunked coding needs HTTP/1.1), and the
+    // check below would pass on that error instead of on the answer
+    // that matters.
     TestServer srv;
     std::string req = "POST /echo HTTP/1.0\r\n";
+    req += "Content-Length: 5\r\n";
+    req += "Expect: 100-continue\r\n";
+    req += "\r\n";
+    req += "hello";
+    const std::string res = RawClient(srv.port()).request(req);
+    assert(status_of(res) == 200);
+    assert(res.find("100 Continue") == std::string::npos);
+    assert(body_of(res) == "hello");
+}
+
+void test_an_unknown_expectation_is_refused() {
+    // RFC 9110 §15.5.17: the answer to an expectation the server
+    // cannot fulfil is 417. The server ignored such an expectation
+    // before, so the client never learned that its request was not
+    // going to be served the way it asked for.
+    TestServer srv;
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Content-Length: 5\r\n";
+    req += "Expect: something-else\r\n";
+    req += "\r\n";
+    req += "hello";
+    const std::string res = RawClient(srv.port()).request(req);
+    assert(status_of(res) == 417);
+    assert(body_of(res).find("expectation cannot be fulfilled") !=
+           std::string::npos);
+    // The interim response is not owed here, so the answer is the
+    // final one.
+    assert(res.find("100 Continue") == std::string::npos);
+}
+
+void test_a_parameterised_100_continue_expectation_is_refused() {
+    // The 100-continue expectation defines no parameter, so an
+    // expectation that carries one is one the server cannot fulfil
+    // (RFC 9110 §10.1.1).
+    TestServer srv;
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Content-Length: 5\r\n";
+    req += "Expect: 100-continue;foo\r\n";
+    req += "\r\n";
+    req += "hello";
+    const std::string res = RawClient(srv.port()).request(req);
+    assert(status_of(res) == 417);
+    assert(body_of(res).find("expectation cannot be fulfilled") !=
+           std::string::npos);
+}
+
+void test_an_unknown_expectation_is_refused_before_the_body_is_read() {
+    // The expectation is refused without reading the body: the client
+    // does not have to send a body it will never be served for.
+    TestServer srv;
+    std::string req = "POST /echo HTTP/1.1\r\n";
     req += "Host: 127.0.0.1\r\n";
     req += "Transfer-Encoding: chunked\r\n";
-    req += "Expect: 100-continue\r\n";
+    req += "Expect: something-else\r\n";
+    req += "\r\n";
+    const std::string res = RawClient(srv.port()).request(req);
+    assert(status_of(res) == 417);
+    assert(body_of(res).find("expectation cannot be fulfilled") !=
+           std::string::npos);
+}
+
+void test_an_unknown_transfer_coding_is_refused() {
+    // RFC 9112 §6.1: a transfer coding the server does not understand
+    // is answered with 501.
+    TestServer srv;
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Transfer-Encoding: gzip\r\n";
+    req += "\r\n";
+    const std::string res = RawClient(srv.port()).request(req);
+    assert(status_of(res) == 501);
+    assert(body_of(res).find("Transfer-Encoding is not supported") !=
+           std::string::npos);
+}
+
+void test_an_unknown_coding_in_front_of_the_chunked_one_is_refused() {
+    // RFC 9112 §6.1: the coding the server cannot decode sits in front
+    // of the chunked one, so the body cannot be decoded at all.
+    TestServer srv;
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Transfer-Encoding: gzip, chunked\r\n";
     req += "\r\n";
     req += "5\r\nhello\r\n";
     req += "0\r\n\r\n";
     const std::string res = RawClient(srv.port()).request(req);
-    assert(res.find("100 Continue") == std::string::npos);
+    assert(status_of(res) == 501);
+    assert(body_of(res).find("Transfer-Encoding is not supported") !=
+           std::string::npos);
+}
+
+void test_duplicate_transfer_encoding_headers_are_refused() {
+    // The two fields are combined into one list of codings
+    // (RFC 9110 §5.3), so the chunked coding would be applied twice
+    // (RFC 9112 §7.1). A client that sends the field twice must not
+    // get a request that is framed differently from what it asked for.
+    TestServer srv;
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Transfer-Encoding: chunked\r\n";
+    req += "Transfer-Encoding: chunked\r\n";
+    req += "\r\n";
+    req += "5\r\nhello\r\n";
+    req += "0\r\n\r\n";
+    const std::string res = RawClient(srv.port()).request(req);
+    assert(status_of(res) == 400);
+}
+
+void test_a_chunk_size_with_too_many_digits_is_refused() {
+    // A chunk size that does not fit in 64 bits is a malformed size,
+    // not a huge body: the size has to be refused instead of wrapping
+    // around into a small number.
+    TestServer srv;
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Transfer-Encoding: chunked\r\n";
+    req += "\r\n";
+    req += "FFFFFFFFFFFFFFFFF\r\n";
+    const std::string res = RawClient(srv.port()).request(req);
+    assert(status_of(res) == 400);
+    assert(body_of(res).find("malformed chunk size") != std::string::npos);
+}
+
+void test_the_chunk_data_is_decoded_while_it_arrives() {
+    // The data of a chunk is copied into the body as it arrives instead
+    // of being collected in the read buffer first: a body near the
+    // limit was resident twice that way, once as the raw bytes and
+    // once as the decoded body.
+    //
+    // The decoder is driven directly here, so the bytes of the body can
+    // be handed over one piece at a time. The first three bytes of a
+    // five byte chunk have to be decoded before the decoder asks for
+    // the rest of the chunk.
+    std::string pending;
+    std::string out;
+    std::string detail;
+    auto read_more = [&]() -> int {
+        if (pending.empty()) {
+            pending += "5\r\nhel";
+            return 0;
+        }
+        // No more bytes are available.
+        detail = "no more bytes";
+        return 408;
+    };
+    const int status =
+        zynta::Server::read_chunked_body(pending, out, read_more, detail);
+    assert(status == 408);
+    assert(out == "hel");
+}
+
+void test_the_decoder_decodes_a_body_that_arrives_in_one_piece() {
+    std::string pending;
+    std::string out;
+    std::string detail;
+    const std::string wire = "5\r\nhello\r\n0\r\n\r\n";
+    std::size_t fed = 0;
+    auto read_more = [&]() -> int {
+        if (fed >= wire.size()) {
+            detail = "no more bytes";
+            return 408;
+        }
+        pending += wire.substr(fed);
+        fed = wire.size();
+        return 0;
+    };
+    const int status =
+        zynta::Server::read_chunked_body(pending, out, read_more, detail);
+    assert(status == 0);
+    assert(out == "hello");
+}
+
+void test_a_body_that_arrives_in_many_chunks_is_decoded() {
+    // A body that is streamed in many pieces has to arrive whole: the
+    // decoder copies the pieces out of the read buffer as they come.
+    TestServer srv;
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Transfer-Encoding: chunked\r\n";
+    req += "\r\n";
+    const std::string piece = "0123456789";
+    std::string want;
+    for (int i = 0; i < 500; ++i) {
+        req += "a\r\n";
+        req += piece;
+        req += "\r\n";
+        want += piece;
+    }
+    req += "0\r\n\r\n";
+    const std::string res = RawClient(srv.port()).request(req);
+    assert(status_of(res) == 200);
+    assert(body_of(res) == want);
 }
 
 void test_a_whitespace_after_the_extension_semicolon_is_accepted() {
@@ -635,6 +827,16 @@ int main() {
     test_a_body_over_the_limit_is_refused();
     test_a_100_continue_expectation_is_honoured_in_any_position();
     test_an_http_1_0_client_gets_no_interim_response();
+    test_an_unknown_expectation_is_refused();
+    test_a_parameterised_100_continue_expectation_is_refused();
+    test_an_unknown_expectation_is_refused_before_the_body_is_read();
+    test_an_unknown_transfer_coding_is_refused();
+    test_an_unknown_coding_in_front_of_the_chunked_one_is_refused();
+    test_duplicate_transfer_encoding_headers_are_refused();
+    test_a_chunk_size_with_too_many_digits_is_refused();
+    test_the_chunk_data_is_decoded_while_it_arrives();
+    test_the_decoder_decodes_a_body_that_arrives_in_one_piece();
+    test_a_body_that_arrives_in_many_chunks_is_decoded();
     test_a_whitespace_after_the_extension_semicolon_is_accepted();
     test_a_quoted_extension_value_with_a_control_character_is_refused();
     test_a_trailer_field_that_is_not_forbidden_is_accepted();
