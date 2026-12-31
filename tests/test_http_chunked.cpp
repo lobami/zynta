@@ -129,6 +129,15 @@ std::string body_of(const std::string& response) {
     return response.substr(sep + 4);
 }
 
+// The body of the final response of an exchange that carried an interim
+// response: the interim response has a header block of its own, so the
+// body follows the last header block.
+std::string final_body_of(const std::string& response) {
+    const std::size_t sep = response.rfind("\r\n\r\n");
+    if (sep == std::string::npos) return "";
+    return response.substr(sep + 4);
+}
+
 // The handler echoes the body it received, so the test can tell whether
 // the chunked body was decoded and delivered.
 class TestServer {
@@ -278,6 +287,113 @@ void test_a_framing_field_in_the_trailer_section_is_refused() {
     assert(body_of(res).find("forbidden trailer field") != std::string::npos);
 }
 
+void test_a_malformed_chunk_extension_is_refused() {
+    // RFC 9112 §7.1.1: the extension name is a token. A malformed
+    // extension is a malformed framing and is refused.
+    TestServer srv;
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Transfer-Encoding: chunked\r\n";
+    req += "\r\n";
+    req += "5;name=\r\nhello\r\n";
+    req += "0\r\n\r\n";
+    const std::string res = RawClient(srv.port()).request(req);
+    assert(status_of(res) == 400);
+    assert(body_of(res).find("malformed chunk extension") != std::string::npos);
+}
+
+void test_a_quoted_chunk_extension_value_is_accepted() {
+    // RFC 9112 §7.1.1: the value of an extension is a token or a
+    // quoted string.
+    TestServer srv;
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Transfer-Encoding: chunked\r\n";
+    req += "\r\n";
+    req += "5;name=\"a value\"\r\nhello\r\n";
+    req += "0\r\n\r\n";
+    const std::string res = RawClient(srv.port()).request(req);
+    assert(status_of(res) == 200);
+    assert(body_of(res) == "hello");
+}
+
+void test_every_forbidden_trailer_field_is_refused() {
+    // RFC 9110 §6.5.1: a field that decides how the message is framed,
+    // is routed, is authenticated or controls the response must not be
+    // sent in the trailer section.
+    const char* const forbidden[] = {
+        "Content-Length", "Transfer-Encoding", "Host", "Trailer", "TE",
+        "Authorization", "Proxy-Authorization", "Proxy-Authenticate",
+        "Cache-Control", "Expect", "Max-Forwards", "Pragma", "Range",
+        "Set-Cookie", "Cookie", "Upgrade", "Via",
+    };
+    for (const char* const field : forbidden) {
+        TestServer srv;
+        std::string req = "POST /echo HTTP/1.1\r\n";
+        req += "Host: 127.0.0.1\r\n";
+        req += "Transfer-Encoding: chunked\r\n";
+        req += "\r\n";
+        req += "5\r\nhello\r\n";
+        req += "0\r\n";
+        req += std::string(field) + ": 5\r\n";
+        req += "\r\n";
+        const std::string res = RawClient(srv.port()).request(req);
+        assert(status_of(res) == 400);
+        assert(body_of(res).find("forbidden trailer field") != std::string::npos);
+    }
+}
+
+void test_a_trailer_value_with_a_control_character_is_refused() {
+    // RFC 9110 §5.5: a field value carries no control character but a
+    // horizontal tab.
+    TestServer srv;
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Transfer-Encoding: chunked\r\n";
+    req += "\r\n";
+    req += "5\r\nhello\r\n";
+    req += "0\r\n";
+    req += "X-Checksum: 12\x01\r\n";
+    req += "\r\n";
+    const std::string res = RawClient(srv.port()).request(req);
+    assert(status_of(res) == 400);
+    assert(body_of(res).find("malformed trailer field") != std::string::npos);
+}
+
+void test_an_expect_list_that_starts_with_100_continue_is_honoured() {
+    // RFC 9110 §10.1.1: the Expect header carries a list of
+    // expectations. The interim response is owed when the first one of
+    // the list asks for it.
+    TestServer srv;
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Transfer-Encoding: chunked\r\n";
+    req += "Expect: 100-continue, something-else\r\n";
+    req += "\r\n";
+    req += "5\r\nhello\r\n";
+    req += "0\r\n\r\n";
+    const std::string res = RawClient(srv.port()).request(req);
+    // The answer starts with the interim response, so the final status
+    // is the last status line of the exchange.
+    assert(res.find("100 Continue") != std::string::npos);
+    assert(res.find("200 OK") != std::string::npos);
+    assert(final_body_of(res) == "hello");
+}
+
+void test_a_body_over_the_limit_is_refused() {
+    // A body that is bigger than the limit is refused, whether it is
+    // announced with a Content-Length or framed with the chunked coding.
+    TestServer srv;
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Transfer-Encoding: chunked\r\n";
+    req += "\r\n";
+    req += "FFFFFFFF\r\n";
+    const std::string res = RawClient(srv.port()).request(req);
+    assert(status_of(res) == 413);
+    assert(body_of(res).find("request body too large") != std::string::npos);
+}
+
 void test_a_malformed_chunk_size_is_refused() {
     TestServer srv;
     std::string req = "POST /echo HTTP/1.1\r\n";
@@ -395,6 +511,12 @@ int main() {
     test_chunked_that_is_not_the_last_coding_is_refused();
     test_a_chunked_request_on_http_1_0_is_refused();
     test_a_large_chunked_body_is_delivered();
+    test_a_malformed_chunk_extension_is_refused();
+    test_a_quoted_chunk_extension_value_is_accepted();
+    test_every_forbidden_trailer_field_is_refused();
+    test_a_trailer_value_with_a_control_character_is_refused();
+    test_an_expect_list_that_starts_with_100_continue_is_honoured();
+    test_a_body_over_the_limit_is_refused();
     std::printf("http chunked tests ok\n");
     return 0;
 }

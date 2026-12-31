@@ -340,6 +340,92 @@ inline bool is_token(const std::string& s) {
     return true;
 }
 
+// The name of a field that must not be sent in the trailer section
+// (RFC 9110 §6.5.1): a trailer field that is needed for the framing,
+// the routing, the request modifiers, the authentication or the
+// response control of the message is not allowed there.
+inline bool is_forbidden_trailer_field(const std::string& name) {
+    static const char* const kForbidden[] = {
+        "authorization", "cache-control", "content-length", "cookie",
+        "expect", "host", "max-forwards", "pragma", "proxy-authenticate",
+        "proxy-authorization", "range", "set-cookie", "te", "trailer",
+        "transfer-encoding", "upgrade", "via",
+    };
+    for (const char* const candidate : kForbidden) {
+        if (name == candidate) return true;
+    }
+    return false;
+}
+
+// The chunk extensions of a chunk size line have to be well formed
+// (RFC 9112 §7.1.1): the line is a list of ";" separated extensions,
+// each with a token name and an optional "=" and a token or quoted
+// string value. The extensions are ignored by the server, but a
+// malformed one is a malformed framing and is refused.
+inline bool chunk_extensions_are_well_formed(const std::string& line,
+                                             std::size_t pos) {
+    while (pos < line.size()) {
+        // The ";" that opens the extension.
+        if (line[pos] != ';') return false;
+        ++pos;
+        // The name of the extension: a token.
+        const std::size_t name_start = pos;
+        while (pos < line.size() && line[pos] != '=' && line[pos] != ';' &&
+               line[pos] != ' ' && line[pos] != '\t') {
+            ++pos;
+        }
+        if (!is_token(line.substr(name_start, pos - name_start))) return false;
+        // Optional whitespace before the "=" of the value.
+        while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) {
+            ++pos;
+        }
+        if (pos < line.size() && line[pos] == '=') {
+            ++pos;
+            while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) {
+                ++pos;
+            }
+            if (pos < line.size() && line[pos] == '"') {
+                // A quoted string: the bytes up to the closing quote.
+                ++pos;
+                while (pos < line.size() && line[pos] != '"') {
+                    if (line[pos] == '\\') {
+                        // An escaped byte inside the quoted string.
+                        ++pos;
+                        if (pos >= line.size()) return false;
+                    }
+                    ++pos;
+                }
+                if (pos >= line.size()) return false;
+                ++pos;
+            } else {
+                const std::size_t value_start = pos;
+                while (pos < line.size() && line[pos] != ';' &&
+                       line[pos] != ' ' && line[pos] != '\t') {
+                    ++pos;
+                }
+                if (!is_token(line.substr(value_start, pos - value_start))) {
+                    return false;
+                }
+            }
+        }
+        // Optional whitespace before the next extension.
+        while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) {
+            ++pos;
+        }
+    }
+    return true;
+}
+
+// The first expectation of an Expect header (RFC 9110 §10.1.1). The
+// header carries a list of expectations; only the first one is looked
+// at, because that is the one the client waits for.
+inline std::string first_expectation_token(const std::string& value) {
+    const std::size_t comma = value.find(',');
+    const std::string first =
+        trim_ows(comma == std::string::npos ? value : value.substr(0, comma));
+    return ascii_lower(first);
+}
+
 // The value of a hexadecimal digit, or -1 if the byte is not one.
 inline int hex_digit_value(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -1062,6 +1148,9 @@ private:
                           std::string& detail) {
         // How much of `pending` was already consumed.
         std::size_t pos = 0;
+        // How many bytes the trailer section takes. The section is
+        // bounded like the head of the request.
+        std::size_t trailer_bytes = 0;
         char chunk_buf[8192];
 
         // Read more bytes into `pending`.
@@ -1125,7 +1214,11 @@ private:
                 detail = "malformed chunk size";
                 return 400;
             }
-            // Whatever follows the size has to be a chunk extension.
+            // Whatever follows the size has to be a chunk extension
+            // (RFC 9112 §7.1.1): the extension name is a token and
+            // its value is a token or a quoted string. The extensions are
+            // ignored, but a malformed one is refused: it is a framing
+            // field and it has to be well formed.
             std::size_t rest_pos = hex_len;
             while (rest_pos < line.size() &&
                    (line[rest_pos] == ' ' || line[rest_pos] == '\t')) {
@@ -1133,6 +1226,10 @@ private:
             }
             if (rest_pos < line.size() && line[rest_pos] != ';') {
                 detail = "malformed chunk size";
+                return 400;
+            }
+            if (!chunk_extensions_are_well_formed(line, rest_pos)) {
+                detail = "malformed chunk extension";
                 return 400;
             }
             std::uint64_t size = 0;
@@ -1169,9 +1266,23 @@ private:
                     // A field that is essential to the framing of the
                     // message must not be sent in the trailer section
                     // (RFC 9110 §6.5.1).
-                    if (name == "content-length" || name == "transfer-encoding" ||
-                        name == "host" || name == "trailer" || name == "te") {
+                    if (is_forbidden_trailer_field(name)) {
                         detail = "forbidden trailer field";
+                        return 400;
+                    }
+                    // The value has to be a field value: no control
+                    // character but a horizontal tab (RFC 9110 §5.5).
+                    const std::string value = field.substr(colon + 1);
+                    for (const char c : value) {
+                        const unsigned char u = static_cast<unsigned char>(c);
+                        if ((u < 0x20 && u != '\t') || u == 0x7f) {
+                            detail = "malformed trailer field";
+                            return 400;
+                        }
+                    }
+                    trailer_bytes += field.size() + 2;
+                    if (trailer_bytes > kMaxHeadBytes) {
+                        detail = "malformed chunked body";
                         return 400;
                     }
                 }
@@ -1511,9 +1622,12 @@ private:
         // A client that announced a body and waits for permission to send
         // it needs an interim response (RFC 9110 §10.1.1).
         auto expect = req.headers.find("Expect");
+        // The header carries a list of expectations (RFC 9110 §10.1.1);
+        // the interim response is owed when the first one of the list
+        // asks for it.
         const bool wants_continue =
             expect != req.headers.end() &&
-            ascii_lower(trim_ows(expect->second)) == "100-continue";
+            first_expectation_token(expect->second) == "100-continue";
         auto send_continue = [&]() {
             if (!wants_continue) return;
             static const char kContinue[] = "HTTP/1.1 100 Continue\r\n\r\n";
