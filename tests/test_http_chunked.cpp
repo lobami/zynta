@@ -287,9 +287,91 @@ void test_a_framing_field_in_the_trailer_section_is_refused() {
     assert(body_of(res).find("forbidden trailer field") != std::string::npos);
 }
 
+void test_a_100_continue_expectation_is_honoured_in_any_position() {
+    // RFC 9110 §10.1.1: the Expect header carries a list of
+    // expectations and the interim response is owed when the list holds
+    // a 100-continue expectation, wherever it sits.
+    TestServer srv;
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Transfer-Encoding: chunked\r\n";
+    req += "Expect: something-else, 100-continue\r\n";
+    req += "\r\n";
+    req += "5\r\nhello\r\n";
+    req += "0\r\n\r\n";
+    const std::string res = RawClient(srv.port()).request(req);
+    assert(res.find("100 Continue") != std::string::npos);
+    assert(res.find("200 OK") != std::string::npos);
+    assert(final_body_of(res) == "hello");
+}
+
+void test_an_http_1_0_client_gets_no_interim_response() {
+    // RFC 9110 §15.2: a 1xx response must not be sent to an HTTP/1.0
+    // client, and the expectation is ignored there (RFC 9110 §10.1.1).
+    TestServer srv;
+    std::string req = "POST /echo HTTP/1.0\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Transfer-Encoding: chunked\r\n";
+    req += "Expect: 100-continue\r\n";
+    req += "\r\n";
+    req += "5\r\nhello\r\n";
+    req += "0\r\n\r\n";
+    const std::string res = RawClient(srv.port()).request(req);
+    assert(res.find("100 Continue") == std::string::npos);
+}
+
+void test_a_whitespace_after_the_extension_semicolon_is_accepted() {
+    // RFC 9112 §7.1.1: the chunk extension may be preceded by optional
+    // whitespace.
+    TestServer srv;
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Transfer-Encoding: chunked\r\n";
+    req += "\r\n";
+    req += "5; name=value\r\nhello\r\n";
+    req += "0\r\n\r\n";
+    const std::string res = RawClient(srv.port()).request(req);
+    assert(status_of(res) == 200);
+    assert(body_of(res) == "hello");
+}
+
+void test_a_quoted_extension_value_with_a_control_character_is_refused() {
+    // RFC 9110 §5.6.4: the quoted string of a chunk extension carries no
+    // control character.
+    TestServer srv;
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Transfer-Encoding: chunked\r\n";
+    req += "\r\n";
+    req += "5;name=\"a\x01b\"\r\nhello\r\n";
+    req += "0\r\n\r\n";
+    const std::string res = RawClient(srv.port()).request(req);
+    assert(status_of(res) == 400);
+    assert(body_of(res).find("malformed chunk extension") != std::string::npos);
+}
+
+void test_a_trailer_field_that_is_not_forbidden_is_accepted() {
+    // The forbidden list must not refuse a field that is allowed in the
+    // trailer section.
+    TestServer srv;
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Transfer-Encoding: chunked\r\n";
+    req += "\r\n";
+    req += "5\r\nhello\r\n";
+    req += "0\r\n";
+    req += "ETag: \"abc\"\r\n";
+    req += "Accept-Ranges: bytes\r\n";
+    req += "\r\n";
+    const std::string res = RawClient(srv.port()).request(req);
+    assert(status_of(res) == 200);
+    assert(body_of(res) == "hello");
+}
+
 void test_a_malformed_chunk_extension_is_refused() {
-    // RFC 9112 §7.1.1: the extension name is a token. A malformed
-    // extension is a malformed framing and is refused.
+    // RFC 9112 §7.1.1: the extension name is a token and its value
+    // is a token or a quoted string. An empty value is malformed, and a
+    // malformed extension is a malformed framing that is refused.
     TestServer srv;
     std::string req = "POST /echo HTTP/1.1\r\n";
     req += "Host: 127.0.0.1\r\n";
@@ -318,9 +400,10 @@ void test_a_quoted_chunk_extension_value_is_accepted() {
 }
 
 void test_every_forbidden_trailer_field_is_refused() {
-    // RFC 9110 §6.5.1: a field that decides how the message is framed,
-    // is routed, is authenticated or controls the response must not be
-    // sent in the trailer section.
+    // A field that decides how the message is framed, is routed, is
+    // authenticated or controls the response must not be sent in the
+    // trailer section (RFC 9110 §6.5.1 and §16.3.2: such a field is not
+    // allowable in a trailer by default).
     const char* const forbidden[] = {
         "Content-Length", "Transfer-Encoding", "Host", "Trailer", "TE",
         "Authorization", "Proxy-Authorization", "Proxy-Authenticate",
@@ -381,8 +464,9 @@ void test_an_expect_list_that_starts_with_100_continue_is_honoured() {
 }
 
 void test_a_body_over_the_limit_is_refused() {
-    // A body that is bigger than the limit is refused, whether it is
-    // announced with a Content-Length or framed with the chunked coding.
+    // A body that is bigger than the limit is refused. Here the body
+    // is framed with the chunked coding; the announced length is
+    // covered by the framing tests.
     TestServer srv;
     std::string req = "POST /echo HTTP/1.1\r\n";
     req += "Host: 127.0.0.1\r\n";
@@ -517,6 +601,11 @@ int main() {
     test_a_trailer_value_with_a_control_character_is_refused();
     test_an_expect_list_that_starts_with_100_continue_is_honoured();
     test_a_body_over_the_limit_is_refused();
+    test_a_100_continue_expectation_is_honoured_in_any_position();
+    test_an_http_1_0_client_gets_no_interim_response();
+    test_a_whitespace_after_the_extension_semicolon_is_accepted();
+    test_a_quoted_extension_value_with_a_control_character_is_refused();
+    test_a_trailer_field_that_is_not_forbidden_is_accepted();
     std::printf("http chunked tests ok\n");
     return 0;
 }

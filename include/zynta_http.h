@@ -368,6 +368,10 @@ inline bool chunk_extensions_are_well_formed(const std::string& line,
         // The ";" that opens the extension.
         if (line[pos] != ';') return false;
         ++pos;
+        // Optional whitespace after the ";" (RFC 9112 §7.1.1).
+        while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) {
+            ++pos;
+        }
         // The name of the extension: a token.
         const std::size_t name_start = pos;
         while (pos < line.size() && line[pos] != '=' && line[pos] != ';' &&
@@ -385,13 +389,27 @@ inline bool chunk_extensions_are_well_formed(const std::string& line,
                 ++pos;
             }
             if (pos < line.size() && line[pos] == '"') {
-                // A quoted string: the bytes up to the closing quote.
+                // A quoted string (RFC 9110 §5.6.4): the bytes up to the
+                // closing quote are qdtext, and a quoted pair is a
+                // backslash with a horizontal tab, a space, a visible
+                // character or an obs-text behind it.
                 ++pos;
                 while (pos < line.size() && line[pos] != '"') {
+                    const unsigned char u = static_cast<unsigned char>(line[pos]);
                     if (line[pos] == '\\') {
-                        // An escaped byte inside the quoted string.
+                        // A quoted pair: the byte behind the backslash.
                         ++pos;
                         if (pos >= line.size()) return false;
+                        const unsigned char e =
+                            static_cast<unsigned char>(line[pos]);
+                        if (e != '\t' && e != ' ' &&
+                            !(e >= 0x21 && e <= 0x7e) && !(e >= 0x80)) {
+                            return false;
+                        }
+                    } else if (u != '\t' && u != ' ' &&
+                               !(u >= 0x21 && u <= 0x5b) &&
+                               !(u >= 0x5d && u <= 0x7e) && !(u >= 0x80)) {
+                        return false;
                     }
                     ++pos;
                 }
@@ -416,14 +434,20 @@ inline bool chunk_extensions_are_well_formed(const std::string& line,
     return true;
 }
 
-// The first expectation of an Expect header (RFC 9110 §10.1.1). The
-// header carries a list of expectations; only the first one is looked
-// at, because that is the one the client waits for.
-inline std::string first_expectation_token(const std::string& value) {
-    const std::size_t comma = value.find(',');
-    const std::string first =
-        trim_ows(comma == std::string::npos ? value : value.substr(0, comma));
-    return ascii_lower(first);
+// Whether an Expect header holds a 100-continue expectation
+// (RFC 9110 §10.1.1). The header carries a list of expectations and the
+// expectation may sit at any place of it.
+inline bool expects_100_continue(const std::string& value) {
+    std::size_t start = 0;
+    for (;;) {
+        const std::size_t comma = value.find(',', start);
+        const std::string item = trim_ows(
+            comma == std::string::npos ? value.substr(start)
+                                       : value.substr(start, comma - start));
+        if (ascii_lower(item) == "100-continue") return true;
+        if (comma == std::string::npos) return false;
+        start = comma + 1;
+    }
 }
 
 // The value of a hexadecimal digit, or -1 if the byte is not one.
@@ -1282,7 +1306,7 @@ private:
                     }
                     trailer_bytes += field.size() + 2;
                     if (trailer_bytes > kMaxHeadBytes) {
-                        detail = "malformed chunked body";
+                        detail = "trailer section too large";
                         return 400;
                     }
                 }
@@ -1623,11 +1647,15 @@ private:
         // it needs an interim response (RFC 9110 §10.1.1).
         auto expect = req.headers.find("Expect");
         // The header carries a list of expectations (RFC 9110 §10.1.1);
-        // the interim response is owed when the first one of the list
-        // asks for it.
+        // the interim response is owed when the list holds a
+        // 100-continue expectation, wherever it sits in the list.
+        //
+        // An HTTP/1.0 client gets no interim response: the expectation
+        // is ignored there (RFC 9110 §10.1.1) and a 1xx response must
+        // not be sent to such a client at all (RFC 9110 §15.2).
         const bool wants_continue =
-            expect != req.headers.end() &&
-            first_expectation_token(expect->second) == "100-continue";
+            version == "HTTP/1.1" && expect != req.headers.end() &&
+            expects_100_continue(expect->second);
         auto send_continue = [&]() {
             if (!wants_continue) return;
             static const char kContinue[] = "HTTP/1.1 100 Continue\r\n\r\n";
