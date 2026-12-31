@@ -346,10 +346,21 @@ inline bool is_token(const std::string& s) {
 // response control of the message is not allowed there.
 inline bool is_forbidden_trailer_field(const std::string& name) {
     static const char* const kForbidden[] = {
-        "authorization", "cache-control", "content-length", "cookie",
-        "expect", "host", "max-forwards", "pragma", "proxy-authenticate",
-        "proxy-authorization", "range", "set-cookie", "te", "trailer",
-        "transfer-encoding", "upgrade", "via",
+        // Message framing.
+        "content-length", "te", "trailer", "transfer-encoding",
+        // Routing.
+        "host",
+        // Request modifiers (controls and conditionals).
+        "cache-control", "expect", "max-forwards", "pragma", "range",
+        // Authentication.
+        "authorization", "cookie", "proxy-authenticate",
+        "proxy-authorization",
+        // Response control data.
+        "age", "expires", "retry-after", "set-cookie", "vary", "warning",
+        // Payload processing.
+        "content-encoding", "content-range", "content-type",
+        // Connection control.
+        "connection", "keep-alive", "proxy-connection", "upgrade", "via",
     };
     for (const char* const candidate : kForbidden) {
         if (name == candidate) return true;
@@ -1607,7 +1618,15 @@ private:
             }
             std::size_t chunked_count = 0;
             for (const std::string& coding : codings) {
-                if (coding == "chunked") ++chunked_count;
+                if (coding == "chunked") {
+                    ++chunked_count;
+                } else if (coding.compare(0, 8, "chunked;") == 0) {
+                    // The chunked coding does not define any parameter
+                    // (RFC 9112 §7.1), so a parameterised chunked is a
+                    // malformed transfer coding and not an unknown one.
+                    fail(cfd, 400, "malformed Transfer-Encoding");
+                    return;
+                }
             }
             if (chunked_count == 0) {
                 // A transfer coding this server does not understand

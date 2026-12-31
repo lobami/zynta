@@ -405,10 +405,21 @@ void test_every_forbidden_trailer_field_is_refused() {
     // trailer section (RFC 9110 §6.5.1 and §16.3.2: such a field is not
     // allowable in a trailer by default).
     const char* const forbidden[] = {
+        // Message framing.
         "Content-Length", "Transfer-Encoding", "Host", "Trailer", "TE",
+        // Routing.
+        // (Host is above.)
+        // Request modifiers (controls and conditionals).
         "Authorization", "Proxy-Authorization", "Proxy-Authenticate",
         "Cache-Control", "Expect", "Max-Forwards", "Pragma", "Range",
+        // Authentication.
         "Set-Cookie", "Cookie", "Upgrade", "Via",
+        // Response control data.
+        "Age", "Expires", "Retry-After", "Vary", "Warning",
+        // Payload processing.
+        "Content-Encoding", "Content-Range", "Content-Type",
+        // Connection control.
+        "Connection", "Keep-Alive", "Proxy-Connection",
     };
     for (const char* const field : forbidden) {
         TestServer srv;
@@ -556,6 +567,21 @@ void test_chunked_that_is_not_the_last_coding_is_refused() {
     assert(status_of(res) == 400);
 }
 
+void test_a_parameterised_chunked_coding_is_refused() {
+    // RFC 9112 §7.1: the chunked coding does not define any parameter,
+    // so a parameterised chunked is a malformed transfer coding and not
+    // an unknown one.
+    TestServer srv;
+    std::string req = "POST /echo HTTP/1.1\r\n";
+    req += "Host: 127.0.0.1\r\n";
+    req += "Transfer-Encoding: chunked;q=1\r\n";
+    req += "\r\n";
+    req += "5\r\nhello\r\n0\r\n\r\n";
+    const std::string res = RawClient(srv.port()).request(req);
+    assert(status_of(res) == 400);
+    assert(body_of(res).find("malformed Transfer-Encoding") != std::string::npos);
+}
+
 void test_a_chunked_request_on_http_1_0_is_refused() {
     // RFC 9112 §7.1: the chunked coding is an HTTP/1.1 feature.
     TestServer srv;
@@ -593,6 +619,7 @@ int main() {
     test_chunked_with_content_length_is_refused();
     test_chunked_applied_twice_is_refused();
     test_chunked_that_is_not_the_last_coding_is_refused();
+    test_a_parameterised_chunked_coding_is_refused();
     test_a_chunked_request_on_http_1_0_is_refused();
     test_a_large_chunked_body_is_delivered();
     test_a_malformed_chunk_extension_is_refused();
