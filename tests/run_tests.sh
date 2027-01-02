@@ -191,6 +191,15 @@ fi
 "$CXX_BIN" -std=c++17 -O2 -Iinclude tests/test_json_double_writer.cpp src/zynta_json.o -o /tmp/zynta_test_json_double_writer
 /tmp/zynta_test_json_double_writer
 
+# 4b4. JSON nesting-depth regression tests. The parser is a recursive
+# descent parser, so the nesting depth of a document is the recursion depth
+# of the parser. Without a limit a document with a few hundred thousand
+# nested arrays exhausted the stack and killed the process, so a client that
+# could send such a document (a JSON request body) could take the server
+# down.
+"$CXX_BIN" -std=c++17 -O2 -Iinclude tests/test_json_depth.cpp src/zynta_json.o -o /tmp/zynta_test_json_depth
+/tmp/zynta_test_json_depth
+
 # 4c. The same number tests against the classic-locale fallback converter.
 # On toolchains that provide the floating point std::from_chars overloads the
 # fallback is never selected, so it would otherwise go untested. The source

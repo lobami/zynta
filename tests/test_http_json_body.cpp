@@ -295,6 +295,36 @@ void test_the_error_answer_is_valid_utf8() {
     }
 }
 
+// A body that nests far deeper than the parser can follow must be
+// answered with a 400, not crash the server. The parser is a recursive
+// descent parser, so the nesting depth of the document is the recursion
+// depth of the parser: a body with a few hundred thousand nested arrays
+// exhausted the stack of the worker thread and took the whole process
+// down. The server has to survive it and keep serving.
+void test_a_deeply_nested_body_is_rejected_and_the_server_survives() {
+    TestServer srv;
+    const int before = g_echo_calls.load();
+
+    std::string body;
+    body.reserve(400001);
+    body.append(200000, '[');
+    body += "1";
+    body.append(200000, ']');
+
+    RawClient c(srv.port());
+    const std::string res = c.request(post_request("application/json", body));
+    assert(status_of(res) == 400);
+    assert(body_of(res).find("malformed JSON body") != std::string::npos);
+    assert(g_echo_calls.load() == before);
+
+    // The server is still there and still answers.
+    RawClient c2(srv.port());
+    const std::string res2 =
+        c2.request(post_request("application/json", "{\"name\":\"alice\"}"));
+    assert(status_of(res2) == 200);
+    assert(g_echo_calls.load() == before + 1);
+}
+
 }  // namespace
 
 int main() {
@@ -303,6 +333,7 @@ int main() {
     test_valid_json_body_still_reaches_the_handler();
     test_a_body_that_is_not_claimed_to_be_json_is_left_alone();
     test_the_error_answer_is_valid_utf8();
+    test_a_deeply_nested_body_is_rejected_and_the_server_survives();
     std::printf("test_http_json_body: OK\n");
     return 0;
 }

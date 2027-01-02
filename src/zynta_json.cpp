@@ -206,6 +206,25 @@ struct Parser {
     const char* data = nullptr;
     std::size_t len = 0;
     std::size_t pos = 0;
+    // How many containers (objects/arrays) are currently open. The parser
+    // is a recursive descent parser, so the nesting depth of the document
+    // is the recursion depth of the parser.
+    int depth = 0;
+
+    // The maximum nesting depth a document may have.
+    //
+    // RFC 8259 does not fix a limit, but it recommends that an
+    // implementation set one: a recursive descent parser turns the
+    // nesting depth of the document into the call depth of the parser, so
+    // a document with a few hundred thousand nested arrays exhausted the
+    // stack and killed the whole process with a stack overflow. A client
+    // that could send such a document (a JSON request body, for example)
+    // could therefore take the server down, and it did so without any
+    // diagnostic.
+    //
+    // 512 is far deeper than any document a client sends on purpose and
+    // shallow enough that the parser stack stays small.
+    static constexpr int kMaxDepth = 512;
 
     explicit Parser(const char* d, std::size_t n) : data(d), len(n) {}
 
@@ -327,10 +346,14 @@ struct Parser {
     }
 
     ValuePtr parse_object() {
+        enter_container();
         expect('{');
         Dict d;
         skip_ws();
-        if (match('}')) return Value::make_dict(std::move(d));
+        if (match('}')) {
+            leave_container();
+            return Value::make_dict(std::move(d));
+        }
         while (true) {
             skip_ws();
             if (eof() || peek() != '"') fail("expected string key");
@@ -343,14 +366,19 @@ struct Parser {
             expect('}');
             break;
         }
+        leave_container();
         return Value::make_dict(std::move(d));
     }
 
     ValuePtr parse_array() {
+        enter_container();
         expect('[');
         std::vector<ValuePtr> a;
         skip_ws();
-        if (match(']')) return Value::make_array(std::move(a));
+        if (match(']')) {
+            leave_container();
+            return Value::make_array(std::move(a));
+        }
         while (true) {
             a.push_back(parse_value());
             skip_ws();
@@ -358,8 +386,21 @@ struct Parser {
             expect(']');
             break;
         }
+        leave_container();
         return Value::make_array(std::move(a));
     }
+
+    // Opens a container. A document that nests deeper than the limit is
+    // rejected instead of being allowed to overflow the stack.
+    void enter_container() {
+        if (depth >= kMaxDepth) {
+            fail("maximum nesting depth of " + std::to_string(kMaxDepth) +
+                 " exceeded");
+        }
+        ++depth;
+    }
+
+    void leave_container() { --depth; }
 
     std::string parse_string() {
         expect('"');
